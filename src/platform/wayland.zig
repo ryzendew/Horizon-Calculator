@@ -16,6 +16,7 @@ pub const Callbacks = struct {
     key: *const fn (*anyopaque, u32, bool, u32, []const u8) void,
     paste: *const fn (*anyopaque, []const u8) void,
     text_input: *const fn (*anyopaque, []const u8) void,
+    text_delete: *const fn (*anyopaque, u32, u32) void,
     preedit: *const fn (*anyopaque, []const u8) void,
     resize: *const fn (*anyopaque, i32, i32) void,
     redraw: *const fn (*anyopaque) void,
@@ -81,6 +82,8 @@ pub const Wayland = struct {
     paste_pending: bool = false,
     text_input_mgr: ?*c.zwp_text_input_manager_v3 = null,
     text_input: ?*c.zwp_text_input_v3 = null,
+    text_input_wanted: bool = false,
+    text_input_focused: bool = false,
     xdg_wm: ?*c.xdg_wm_base = null,
     deco_mgr: ?*c.zxdg_decoration_manager_v1 = null,
     main_deco: ?*c.zxdg_toplevel_decoration_v1 = null,
@@ -389,11 +392,41 @@ pub const Wayland = struct {
     }
 
     fn textInputEnable(self: *Wayland) void {
-        if (self.text_input) |ti| c.zwp_text_input_v3_enable(ti);
+        self.text_input_focused = true;
+        if (!self.text_input_wanted) return;
+        self.ensureTextInput();
+        if (self.text_input) |ti| {
+            c.zwp_text_input_v3_enable(ti);
+            // text-input-v3 state changes take effect on commit.
+            c.zwp_text_input_v3_commit(ti);
+        }
     }
 
     fn textInputDisable(self: *Wayland) void {
-        if (self.text_input) |ti| c.zwp_text_input_v3_disable(ti);
+        self.text_input_focused = false;
+        if (self.text_input) |ti| {
+            c.zwp_text_input_v3_disable(ti);
+            c.zwp_text_input_v3_commit(ti);
+        }
+    }
+
+    /// Enable text-input-v3 only while the notebook editor has a caret, so
+    /// compositors that emit commit_string do not interfere with calculator
+    /// keys or form fields elsewhere.
+    pub fn setTextInputWanted(self: *Wayland, on: bool) void {
+        if (self.text_input_wanted == on) return;
+        self.text_input_wanted = on;
+        if (!self.text_input_focused) return;
+        if (on) {
+            self.ensureTextInput();
+            if (self.text_input) |ti| {
+                c.zwp_text_input_v3_enable(ti);
+                c.zwp_text_input_v3_commit(ti);
+            }
+        } else if (self.text_input) |ti| {
+            c.zwp_text_input_v3_disable(ti);
+            c.zwp_text_input_v3_commit(ti);
+        }
     }
 
     pub fn ready(self: *const Wayland) bool {
@@ -903,11 +936,10 @@ fn tiPreedit(data: ?*anyopaque, obj: ?*c.zwp_text_input_v3, text: [*c]const u8, 
     if (self.cb) |cb| cb.preedit(cb.ctx, std.mem.span(text));
 }
 
-fn tiNoopDelete(data: ?*anyopaque, obj: ?*c.zwp_text_input_v3, before: u32, after: u32) callconv(.c) void {
-    _ = data;
+fn tiDelete(data: ?*anyopaque, obj: ?*c.zwp_text_input_v3, before: u32, after: u32) callconv(.c) void {
     _ = obj;
-    _ = before;
-    _ = after;
+    const self: *Wayland = @ptrCast(@alignCast(data.?));
+    if (self.cb) |cb| cb.text_delete(cb.ctx, before, after);
 }
 
 fn tiNoopDone(data: ?*anyopaque, obj: ?*c.zwp_text_input_v3, serial: u32) callconv(.c) void {
@@ -930,7 +962,7 @@ const text_input_listener = c.zwp_text_input_v3_listener{
     .leave = tiNoopEnter,
     .preedit_string = tiPreedit,
     .commit_string = tiCommit,
-    .delete_surrounding_text = tiNoopDelete,
+    .delete_surrounding_text = tiDelete,
     .done = tiNoopDone,
 };
 

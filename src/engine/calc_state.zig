@@ -17,6 +17,7 @@ pub const timecalc = @import("timecalc");
 pub const finance = @import("finance");
 pub const stats = @import("stats");
 pub const solve = @import("solve");
+pub const notes = @import("notes");
 
 pub const Key = engine.Key;
 pub const SciKey = keys.SciKey;

@@ -154,6 +154,11 @@ fn cbTextInput(ctx: *anyopaque, text: []const u8) void {
     app.handleTextInput(text);
 }
 
+fn cbTextDelete(ctx: *anyopaque, before: u32, after: u32) void {
+    const app: *App = @ptrCast(@alignCast(ctx));
+    app.handleTextDelete(before, after);
+}
+
 fn cbPreedit(ctx: *anyopaque, text: []const u8) void {
     const app: *App = @ptrCast(@alignCast(ctx));
     app.handlePreedit(text);
@@ -306,6 +311,7 @@ pub fn main() !void {
             app.seedDefaultNotes();
             app.saveNotes();
         }
+        app.notes_caret = app.notes_len;
     }
     {
         var vbuf: [8192]u8 = undefined;
@@ -402,6 +408,7 @@ pub fn main() !void {
         .key = cbKey,
         .paste = cbPaste,
         .text_input = cbTextInput,
+        .text_delete = cbTextDelete,
         .preedit = cbPreedit,
         .resize = cbResize,
         .redraw = cbRedraw,

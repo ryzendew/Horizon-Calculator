@@ -86,6 +86,11 @@ pub const Id = union(enum) {
     bit: u8,
     rail_mode: Mode,
     notes_btn,
+    note_todo,
+    note_table,
+    note_row_add,
+    note_col_add,
+    note_row_del,
     date_field_a,
     date_field_b,
     date_swap,
@@ -154,6 +159,34 @@ pub const title_h_simple: f64 = 30.0;
 pub const title_h_wide: f64 = 30.0;
 pub const display_h: f64 = 112.0;
 
+/// Notebook layout constants shared by app.zig (layout/hit-testing) and
+/// draw.zig (rendering).
+pub const notes_header_h: f64 = 34.0;
+pub const notes_toolbar_h: f64 = 32.0;
+pub const notes_row_h: f64 = 24.0;
+pub const notes_table_row_h: f64 = 28.0;
+pub const notes_table_sep_h: f64 = 8.0;
+pub const notes_binding_w: f64 = 30.0;
+pub const notes_margin_w: f64 = 36.0;
+pub const notes_checkbox_size: f64 = 16.0;
+pub const notes_todo_text_dx: f64 = 24.0;
+pub const notes_char_w: f64 = 7.4;
+pub const notes_tool_labels = [_][]const u8{ "Todo", "Table", "+Row", "+Col", "-Row" };
+
+pub fn noteLineHeight(line: []const u8) f64 {
+    if (calc.notes.isTableLine(line)) {
+        return if (calc.notes.isTableSeparator(line)) notes_table_sep_h else notes_table_row_h;
+    }
+    return notes_row_h;
+}
+
+pub fn isNoteToolId(id: Id) bool {
+    return switch (id) {
+        .note_todo, .note_table, .note_row_add, .note_col_add, .note_row_del => true,
+        else => false,
+    };
+}
+
 const digit_labels = [_][]const u8{ "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" };
 
 pub fn stdGlyph(k: engine.Key) []const u8 {
@@ -188,6 +221,19 @@ fn kindOfSci(k: keys.SciKey) Kind {
         else => .func,
     };
 }
+
+pub const NotesGeom = struct {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    content_x: f64,
+    text_x: f64,
+    text_right: f64,
+    paper_y: f64,
+    paper_h: f64,
+    paper_bottom: f64,
+};
 
 pub const App = struct {
     wl: *wl.Wayland,
@@ -326,6 +372,14 @@ pub const App = struct {
     ime_len: usize = 0,
     notes_buf: [16384]u8 = @splat(0),
     notes_len: usize = 0,
+    notes_caret: usize = 0,
+    notes_scroll: f64 = 0,
+    /// Last printable key text inserted from wl_keyboard, used to swallow
+    /// the matching text-input-v3 commit_string echo (prevents double typing).
+    notes_key_echo: [64]u8 = @splat(0),
+    notes_key_echo_len: usize = 0,
+    notes_key_echo_ms: i64 = 0,
+    notes_echo_from_key: bool = false,
     reduce_motion: bool = false,
 
     /// Partial-damage repaint tracking (logical coords). Hover/press/value
@@ -487,10 +541,15 @@ pub const App = struct {
             .stats => self.layoutStats(),
             .time => self.layoutTime(),
         }
+        if (self.mode == .notes or self.notes_open) {
+            self.layoutNotesToolbar();
+            self.notesEnsureCaretVisible();
+        }
         if (self.mode == .date and !self.date_seeded) self.seedDateFields();
         if (self.mode == .fin and !self.fin_seeded) self.seedFinFields();
         if (self.mode == .stats and !self.stats_seeded) self.seedStatsFields();
         if (self.mode == .time and !self.time_seeded) self.seedTimeFields();
+        self.wl.setTextInputWanted(self.mode == .notes or self.notes_open);
         // Pending-operator highlight may have changed with this layout
         // (every key path funnels through relayout): dirty the old and
         // new operator buttons so partial repaints refresh both.
@@ -661,9 +720,28 @@ pub const App = struct {
     }
 
     fn layoutNotes(self: *App) void {
-        // Keyboard-only editor (§8.9): no keypad buttons; the variables
-        // sidebar replaces the history sidebar in draw.zig.
+        // Notebook editor: variables sidebar + notebook toolbar buttons.
         self.sidebar_w = 210.0;
+    }
+
+    fn layoutNotesToolbar(self: *App) void {
+        const g = self.notesPageGeom();
+        const x0 = g.content_x + 4.0;
+        const avail = g.x + g.w - 8.0 - x0;
+        if (avail < 60.0) return;
+        const gap: f64 = 4.0;
+        const bw = @max(20.0, (avail - 4.0 * gap) / 5.0);
+        const by = g.y + notes_header_h + 2.0;
+        const bh = notes_toolbar_h - 6.0;
+        const text = self.notesText();
+        const li = calc.notes.lineIndexAt(text, self.notes_caret);
+        const in_table = calc.notes.tableBlockAt(text, li) != null;
+        const ids = [_]Id{ .note_todo, .note_table, .note_row_add, .note_col_add, .note_row_del };
+        for (ids, 0..) |id, i| {
+            var kind: Kind = .func;
+            if ((id == .note_row_add or id == .note_col_add or id == .note_row_del) and !in_table) kind = .disabled;
+            self.add(id, x0 + @as(f64, @floatFromInt(i)) * (bw + gap), by, bw, bh, kind, notes_tool_labels[i]);
+        }
     }
 
     fn layoutDate(self: *App) void {
@@ -941,7 +1019,8 @@ pub const App = struct {
             if (f < self.button_count) self.markButton(f);
         }
         if (self.notes_open or self.notesAnimActive()) {
-            // Slide-over notes panel: only header controls stay hoverable.
+            // Slide-over notes panel: header controls and notebook toolbar
+            // buttons stay hoverable; todo checkboxes show a pointer cursor.
             const dh = self.hitTest(x, y);
             var keep: ?usize = null;
             if (dh) |hi| {
@@ -951,6 +1030,8 @@ pub const App = struct {
                         .notes_btn, .close, .minimize, .zoom => keep = hi,
                         else => {},
                     }
+                } else if (self.notes_open and isNoteToolId(b.id)) {
+                    keep = hi;
                 }
             }
             if (keep != self.hover) {
@@ -959,7 +1040,8 @@ pub const App = struct {
                 if (keep) |n| self.markButton(n);
                 self.requestRedraw();
             }
-            self.wl.setCursor(if (keep != null) "pointer" else "left_ptr");
+            const over_cb = self.notes_open and self.notesHoverCheckbox(x, y);
+            self.wl.setCursor(if (keep != null or over_cb) "pointer" else "left_ptr");
             if (self.hist_hover != null) {
                 self.hist_hover = null;
                 self.markSidebar();
@@ -990,6 +1072,9 @@ pub const App = struct {
                 self.wl.setCursor("left_ptr");
             }
             self.requestRedraw();
+        }
+        if (self.mode == .notes and !self.notes_open and self.hover == null) {
+            self.wl.setCursor(if (self.notesHoverCheckbox(x, y)) "pointer" else "left_ptr");
         }
     }
 
@@ -1135,10 +1220,16 @@ pub const App = struct {
                             .notes_btn, .close, .minimize, .zoom => allow = true,
                             else => {},
                         }
+                    } else if (self.notes_open and isNoteToolId(hb.id)) {
+                        allow = true;
                     }
                 }
                 if (!allow) {
-                    if (!in_panel) self.setNotesDrawer(false);
+                    if (self.notes_open and in_panel) {
+                        _ = self.notesClickAt(self.mouse_x, self.mouse_y);
+                    } else if (!in_panel) {
+                        self.setNotesDrawer(false);
+                    }
                     return;
                 }
             }
@@ -1179,6 +1270,8 @@ pub const App = struct {
                 self.pressed = i;
                 self.press_t0 = nowMs();
                 self.markButton(i);
+            } else if (self.mode == .notes and !self.notes_open) {
+                _ = self.notesClickAt(self.mouse_x, self.mouse_y);
             }
         } else {
             if (self.pressed) |i| {
@@ -1213,6 +1306,26 @@ pub const App = struct {
             .notes_btn => {
                 self.toggleNotesDrawer();
                 return;
+            },
+            .note_todo => {
+                _ = calc.notes.insertTodo(&self.notes_buf, &self.notes_len, &self.notes_caret);
+                self.notesEdited();
+            },
+            .note_table => {
+                _ = calc.notes.insertTable(&self.notes_buf, &self.notes_len, &self.notes_caret);
+                self.notesEdited();
+            },
+            .note_row_add => {
+                _ = calc.notes.tableAddRow(&self.notes_buf, &self.notes_len, &self.notes_caret);
+                self.notesEdited();
+            },
+            .note_col_add => {
+                _ = calc.notes.tableAddCol(&self.notes_buf, &self.notes_len, &self.notes_caret);
+                self.notesEdited();
+            },
+            .note_row_del => {
+                _ = calc.notes.tableDeleteRow(&self.notes_buf, &self.notes_len, &self.notes_caret);
+                self.notesEdited();
             },
             .date_field_a => self.date_focus = 0,
             .date_field_b => self.date_focus = 1,
@@ -1410,6 +1523,332 @@ pub const App = struct {
         };
     }
 
+    /// Notebook page geometry shared by layout, pointer hit-testing and
+    /// draw.zig. When the slide-over drawer is open the page lives inside it;
+    /// otherwise it occupies the Notes-mode content area beside the sidebar.
+    pub fn notesPageGeom(self: *const App) NotesGeom {
+        var px: f64 = 0;
+        var py: f64 = 0;
+        var pw: f64 = 0;
+        var ph: f64 = 0;
+        if (self.notes_open) {
+            const r = self.notesDrawerRect();
+            px = r.x + 8.0;
+            py = r.y + 8.0;
+            pw = @max(0.0, r.w - 16.0);
+            ph = @max(0.0, r.h - 16.0);
+        } else {
+            const wf: f64 = @floatFromInt(self.width);
+            const hf: f64 = @floatFromInt(self.height);
+            px = rail_w + self.sidebar_w + 4.0;
+            py = self.titleH() + self.dispH() + 8.0;
+            pw = @max(0.0, wf - px - 10.0);
+            ph = @max(0.0, hf - py - 10.0);
+        }
+        const content_x = px + notes_binding_w;
+        const text_x = content_x + notes_margin_w;
+        const text_right = @max(text_x + 24.0, px + pw - 14.0);
+        const paper_y = py + notes_header_h + notes_toolbar_h;
+        const paper_h = @max(0.0, ph - notes_header_h - notes_toolbar_h);
+        return .{
+            .x = px,
+            .y = py,
+            .w = pw,
+            .h = ph,
+            .content_x = content_x,
+            .text_x = text_x,
+            .text_right = text_right,
+            .paper_y = paper_y,
+            .paper_h = paper_h,
+            .paper_bottom = paper_y + paper_h,
+        };
+    }
+
+    pub fn notesClampCaret(self: *App) void {
+        if (self.notes_caret > self.notes_len) self.notes_caret = self.notes_len;
+    }
+
+    /// Keep the caret line inside the notebook paper viewport.
+    pub fn notesEnsureCaretVisible(self: *App) void {
+        const g = self.notesPageGeom();
+        const view_h = @max(1.0, g.paper_h - 24.0);
+        const text = self.notesText();
+        const caret = @min(self.notes_caret, self.notes_len);
+        const target = calc.notes.lineIndexAt(text, caret);
+        const cnt = calc.notes.lineCount(text);
+        var top_h: f64 = 0;
+        var line_h: f64 = notes_row_h;
+        var total: f64 = 0;
+        var i: usize = 0;
+        while (i < cnt) : (i += 1) {
+            const sp = calc.notes.lineBounds(text, i);
+            const h = noteLineHeight(text[sp.start..sp.end]);
+            if (i == target) {
+                line_h = h;
+            } else if (i < target) {
+                top_h += h;
+            }
+            total += h;
+        }
+        const max_scroll = @max(0.0, total - view_h);
+        if (top_h < self.notes_scroll) self.notes_scroll = top_h;
+        if (top_h + line_h > self.notes_scroll + view_h) self.notes_scroll = top_h + line_h - view_h;
+        self.notes_scroll = std.math.clamp(self.notes_scroll, 0.0, max_scroll);
+    }
+
+    fn notesEdited(self: *App) void {
+        self.notesClampCaret();
+        self.notesEnsureCaretVisible();
+        self.saveNotes();
+        self.full_dirty = true;
+        self.requestRedraw();
+        self.relayout();
+    }
+
+    fn notesInsertBytes(self: *App, data: []const u8) bool {
+        if (data.len == 0) return false;
+        if (!calc.notes.insertAt(&self.notes_buf, &self.notes_len, self.notes_caret, data)) return false;
+        self.notes_caret += data.len;
+        return true;
+    }
+
+    /// Insert committed/pasted text, normalizing CRLF and tabs. Printable
+    /// control bytes are dropped so pasted binary data cannot corrupt layout.
+    fn notesInsertCommitted(self: *App, raw: []const u8) bool {
+        var tmp: [512]u8 = undefined;
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < raw.len and n < tmp.len) {
+            const ch = raw[i];
+            if (ch == '\r') {
+                if (i + 1 < raw.len and raw[i + 1] == '\n') i += 1;
+                tmp[n] = '\n';
+                n += 1;
+                i += 1;
+                continue;
+            }
+            if (ch == '\t') {
+                if (n + 2 <= tmp.len) {
+                    tmp[n] = ' ';
+                    tmp[n + 1] = ' ';
+                    n += 2;
+                }
+                i += 1;
+                continue;
+            }
+            if (ch >= 0x20 or ch == '\n') {
+                tmp[n] = ch;
+                n += 1;
+            }
+            i += 1;
+        }
+        if (n == 0) return false;
+        return self.notesInsertBytes(tmp[0..n]);
+    }
+
+    fn notesEchoMatches(self: *const App, text: []const u8) bool {
+        if (text.len == 0 or self.notes_key_echo_len != text.len) return false;
+        if (nowMs() - self.notes_key_echo_ms >= 150) return false;
+        return std.mem.eql(u8, self.notes_key_echo[0..self.notes_key_echo_len], text);
+    }
+
+    fn notesSetEcho(self: *App, text: []const u8, from_key: bool) void {
+        const el = @min(text.len, self.notes_key_echo.len);
+        @memcpy(self.notes_key_echo[0..el], text[0..el]);
+        self.notes_key_echo_len = el;
+        self.notes_key_echo_ms = nowMs();
+        self.notes_echo_from_key = from_key;
+    }
+
+    /// Column widths for a table block, shared by draw.zig and click mapping.
+    pub fn notesTableWidths(self: *const App, block: calc.notes.Block, out: []f64) usize {
+        const g = self.notesPageGeom();
+        const avail = @max(40.0, g.text_right - g.text_x);
+        const cols = @min(@min(block.cols, out.len), 32);
+        if (cols == 0) return 0;
+        var weights: [32]f64 = @splat(4.0);
+        const text = self.notesText();
+        const cnt = calc.notes.lineCount(text);
+        var li = block.first;
+        while (li <= block.last and li < cnt) : (li += 1) {
+            const sp = calc.notes.lineBounds(text, li);
+            const line = text[sp.start..sp.end];
+            var cells: [32]calc.notes.Cell = undefined;
+            const n = calc.notes.parseCells(line, &cells);
+            var ci: usize = 0;
+            while (ci < n and ci < cols) : (ci += 1) {
+                const len = cells[ci].end - cells[ci].start;
+                const wt = @as(f64, @floatFromInt(len)) + 3.0;
+                if (wt > weights[ci]) weights[ci] = wt;
+            }
+        }
+        var total: f64 = 0;
+        for (weights[0..cols]) |w| total += w;
+        if (total <= 0) total = 1.0;
+        var used: f64 = 0;
+        var ci: usize = 0;
+        while (ci < cols) : (ci += 1) {
+            const w = if (ci + 1 == cols) avail - used else avail * weights[ci] / total;
+            out[ci] = @max(0.0, w);
+            used += out[ci];
+        }
+        return cols;
+    }
+
+    fn notesCaretLineStart(self: *const App) usize {
+        const text = self.notesText();
+        const sp = calc.notes.lineBounds(text, calc.notes.lineIndexAt(text, self.notes_caret));
+        return sp.start;
+    }
+
+    fn notesMoveVertical(self: *App, dir: i32) bool {
+        const text = self.notesText();
+        const cnt = calc.notes.lineCount(text);
+        const cur = calc.notes.lineIndexAt(text, self.notes_caret);
+        const target_i: i32 = @as(i32, @intCast(cur)) + dir;
+        if (target_i < 0 or target_i >= @as(i32, @intCast(cnt))) return false;
+        const cur_sp = calc.notes.lineBounds(text, cur);
+        var col: usize = 0;
+        var p = cur_sp.start;
+        while (p < self.notes_caret and p < cur_sp.end) {
+            p = calc.notes.nextUtf8Boundary(text[0..cur_sp.end], p);
+            col += 1;
+        }
+        const tgt_sp = calc.notes.lineBounds(text, @intCast(target_i));
+        var q = tgt_sp.start;
+        var k: usize = 0;
+        while (k < col and q < tgt_sp.end) : (k += 1) {
+            q = calc.notes.nextUtf8Boundary(text[0..tgt_sp.end], q);
+        }
+        self.notes_caret = q;
+        return true;
+    }
+
+    /// Hit-test the todo checkbox under a point (used for the pointer cursor).
+    pub fn notesHoverCheckbox(self: *const App, x: f64, y: f64) bool {
+        const g = self.notesPageGeom();
+        if (g.w <= 0 or g.h <= 0) return false;
+        if (x < g.x or x >= g.x + g.w or y < g.paper_y or y >= g.paper_bottom) return false;
+        const text = self.notesText();
+        const cnt = calc.notes.lineCount(text);
+        const content_top = g.paper_y + 12.0 - self.notes_scroll;
+        var yy = content_top;
+        var i: usize = 0;
+        while (i < cnt and yy < g.paper_bottom) : (i += 1) {
+            const sp = calc.notes.lineBounds(text, i);
+            const line = text[sp.start..sp.end];
+            const h = noteLineHeight(line);
+            if (y >= yy and y < yy + h and calc.notes.parseTodo(line) != null) {
+                const cb_x = g.text_x;
+                const cb_y = yy + h / 2.0 - notes_checkbox_size / 2.0;
+                return x >= cb_x - 4.0 and x < cb_x + notes_checkbox_size + 4.0 and
+                    y >= cb_y - 4.0 and y < cb_y + notes_checkbox_size + 4.0;
+            }
+            yy += h;
+        }
+        return false;
+    }
+
+    /// Map a click inside the notebook page to a checkbox toggle or caret
+    /// position. Returns true when the click was consumed.
+    pub fn notesClickAt(self: *App, x: f64, y: f64) bool {
+        const g = self.notesPageGeom();
+        if (g.w <= 0 or g.h <= 0) return false;
+        if (x < g.x or x >= g.x + g.w or y < g.paper_y or y >= g.paper_bottom) return false;
+        self.notesClampCaret();
+        const text = self.notesText();
+        const cnt = calc.notes.lineCount(text);
+        const content_top = g.paper_y + 12.0 - self.notes_scroll;
+        var yy = content_top;
+        var i: usize = 0;
+        while (i < cnt) : (i += 1) {
+            const sp = calc.notes.lineBounds(text, i);
+            const line = text[sp.start..sp.end];
+            const h = noteLineHeight(line);
+            if (y >= yy and y < yy + h) {
+                if (calc.notes.isTableLine(line)) {
+                    if (calc.notes.isTableSeparator(line)) {
+                        self.notes_caret = @min(sp.start, self.notes_len);
+                    } else if (calc.notes.tableBlockAt(text, i)) |block| {
+                        var widths: [32]f64 = undefined;
+                        const ncols = self.notesTableWidths(block, &widths);
+                        var cells: [32]calc.notes.Cell = undefined;
+                        const n = calc.notes.parseCells(line, &cells);
+                        var cx = g.text_x;
+                        var chosen: usize = 0;
+                        while (chosen < n) : (chosen += 1) {
+                            const ww = if (chosen < ncols) widths[chosen] else notes_char_w * 4.0;
+                            if (x < cx + ww) break;
+                            cx += ww;
+                        }
+                        if (chosen >= n) {
+                            self.notes_caret = sp.end;
+                        } else {
+                            const cell = cells[chosen];
+                            const abs_start = sp.start + cell.start;
+                            const abs_end = sp.start + cell.end;
+                            const within = x - (cx + 6.0);
+                            const cfl = @floor(within / notes_char_w + 0.5);
+                            const want: usize = if (cfl <= 0) 0 else @intFromFloat(@min(cfl, 512.0));
+                            var p = abs_start;
+                            var k: usize = 0;
+                            while (k < want and p < abs_end) : (k += 1) {
+                                p = calc.notes.nextUtf8Boundary(text[0..abs_end], p);
+                            }
+                            if (p > abs_end) p = abs_end;
+                            self.notes_caret = p;
+                        }
+                    }
+                } else if (calc.notes.parseTodo(line)) |info| {
+                    const cb_x = g.text_x;
+                    const cb_y = yy + h / 2.0 - notes_checkbox_size / 2.0;
+                    if (x >= cb_x - 4.0 and x < cb_x + notes_checkbox_size + 4.0 and
+                        y >= cb_y - 4.0 and y < cb_y + notes_checkbox_size + 4.0)
+                    {
+                        if (calc.notes.toggleTodoAt(&self.notes_buf, self.notes_len, sp.start)) {
+                            self.notes_caret = sp.start;
+                            self.notesEdited();
+                            return true;
+                        }
+                    }
+                    const base = g.text_x + notes_todo_text_dx;
+                    const content_start = sp.start + @min(info.text_start, line.len);
+                    const cfl = @floor((x - base) / notes_char_w + 0.5);
+                    const want: usize = if (x <= base or cfl <= 0) 0 else @intFromFloat(@min(cfl, 512.0));
+                    var p = content_start;
+                    var k: usize = 0;
+                    while (k < want and p < sp.end) : (k += 1) {
+                        p = calc.notes.nextUtf8Boundary(text[0..sp.end], p);
+                    }
+                    if (p > sp.end) p = sp.end;
+                    self.notes_caret = p;
+                } else {
+                    const cfl = @floor((x - g.text_x) / notes_char_w + 0.5);
+                    const want: usize = if (x <= g.text_x or cfl <= 0) 0 else @intFromFloat(@min(cfl, 512.0));
+                    var p = sp.start;
+                    var k: usize = 0;
+                    while (k < want and p < sp.end) : (k += 1) {
+                        p = calc.notes.nextUtf8Boundary(text[0..sp.end], p);
+                    }
+                    if (p > sp.end) p = sp.end;
+                    self.notes_caret = p;
+                }
+                self.notesClampCaret();
+                self.notesEnsureCaretVisible();
+                self.full_dirty = true;
+                self.requestRedraw();
+                return true;
+            }
+            yy += h;
+            if (yy > g.paper_bottom) break;
+        }
+        self.notes_caret = self.notes_len;
+        self.notesEnsureCaretVisible();
+        self.full_dirty = true;
+        self.requestRedraw();
+        return true;
+    }
+
     pub fn notesAnimActive(self: *const App) bool {
         if (self.notes_anim_dur <= 0) return false;
         return nowMs() - self.notes_anim_t0 < self.notes_anim_dur;
@@ -1442,7 +1881,12 @@ pub const App = struct {
         self.notes_anim_t0 = nowMs();
         self.notes_anim_dur = dur;
         self.hover = null;
+        if (open) {
+            self.notesClampCaret();
+            self.notesEnsureCaretVisible();
+        }
         self.full_dirty = true;
+        self.relayout();
         self.requestRedraw();
     }
 
@@ -1519,6 +1963,10 @@ pub const App = struct {
         if (target == .time) {
             self.time_note_len = 0;
             self.refreshTime();
+        }
+        if (target == .notes) {
+            self.notesClampCaret();
+            self.notesEnsureCaretVisible();
         }
         if (target != .advanced and target != .simple) {
             if (self.calc.expr_active) _ = self.calc.evalExpr();
@@ -1620,14 +2068,8 @@ pub const App = struct {
     /// Paste (§6.5): accept grouped numbers, currency prefixes and full
     /// expressions; anything invalid leaves state untouched with a note.
     pub fn handlePaste(self: *App, raw: []const u8) void {
-        if (self.notes_open) {
-            for (raw) |ch| {
-                if (ch == '\n' or ch == '\t' or ch == '\r') continue;
-                if (ch >= 0x20 and ch != 0x7f) self.notesAppendByte(ch);
-            }
-            self.saveNotes();
-            self.full_dirty = true;
-            self.requestRedraw();
+        if (self.mode == .notes or self.notes_open) {
+            if (self.notesInsertCommitted(raw)) self.notesEdited();
             return;
         }
         if (self.mode == .time) {
@@ -2851,6 +3293,12 @@ pub const App = struct {
             \\pi * 5^2
             \\sqrt(2)
             \\solve x^2 - 2, 1
+            \\- [ ] Review monthly budget
+            \\- [ ] Pay utilities
+            \\| Item | Qty | Price |
+            \\| --- | --- | --- |
+            \\| Coffee | 2 | 4.50 |
+            \\| Bread | 1 | 3.20 |
         ;
         const n = @min(seed.len, self.notes_buf.len);
         @memcpy(self.notes_buf[0..n], seed[0..n]);
@@ -2859,57 +3307,130 @@ pub const App = struct {
             self.notes_buf[self.notes_len] = '\n';
             self.notes_len += 1;
         }
-    }
-
-    fn notesAppendByte(self: *App, ch: u8) void {
-        if (self.notes_len < self.notes_buf.len) {
-            self.notes_buf[self.notes_len] = ch;
-            self.notes_len += 1;
-        }
-    }
-
-    fn notesCurrentLineStart(self: *const App) usize {
-        var i = self.notes_len;
-        while (i > 0) {
-            i -= 1;
-            if (self.notes_buf[i] == '\n') return i + 1;
-        }
-        return 0;
+        self.notes_caret = self.notes_len;
     }
 
     fn onKeyNotes(self: *App, sym: u32, text: []const u8) bool {
         const S = c.xkb_keysym_t;
+        const doc = self.notesText();
+        self.notesClampCaret();
+        var changed = false;
+        var moved = false;
         switch (sym) {
             @as(S, c.XKB_KEY_Return), @as(S, c.XKB_KEY_KP_Enter) => {
-                const line = self.notes_buf[self.notesCurrentLineStart()..self.notes_len];
-                const trimmed_line = std.mem.trim(u8, line, " \t");
-                if (std.mem.startsWith(u8, trimmed_line, "solve")) {
-                    _ = self.calc.evalSolveLine(line);
+                const li = calc.notes.lineIndexAt(doc, self.notes_caret);
+                const sp = calc.notes.lineBounds(doc, li);
+                const line = doc[sp.start..sp.end];
+                if (calc.notes.isTableLine(line)) {
+                    if (calc.notes.tableAddRow(&self.notes_buf, &self.notes_len, &self.notes_caret)) changed = true;
+                } else if (calc.notes.parseTodo(line)) |_| {
+                    // Todo lines are prose, not math: continue the checklist.
+                    if (self.notesInsertBytes("\n- [ ] ")) changed = true;
                 } else {
-                    _ = self.calc.evalLine(line);
+                    if (std.mem.trim(u8, line, " \t").len > 0) {
+                        const trimmed_line = std.mem.trim(u8, line, " \t");
+                        if (std.mem.startsWith(u8, trimmed_line, "solve")) {
+                            _ = self.calc.evalSolveLine(line);
+                        } else {
+                            _ = self.calc.evalLine(line);
+                        }
+                    }
+                    if (self.notesInsertBytes("\n")) changed = true;
                 }
-                self.notesAppendByte('\n');
             },
             @as(S, c.XKB_KEY_BackSpace) => {
-                if (self.notes_len > 0) self.notes_len -= 1;
+                if (self.notes_caret > 0) {
+                    const prev = calc.notes.prevUtf8Boundary(doc, self.notes_caret);
+                    _ = calc.notes.deleteRange(&self.notes_buf, &self.notes_len, prev, self.notes_caret);
+                    self.notes_caret = prev;
+                    changed = true;
+                }
             },
-            @as(S, c.XKB_KEY_Escape), @as(S, c.XKB_KEY_Delete) => {
-                self.notes_len = self.notesCurrentLineStart();
+            @as(S, c.XKB_KEY_Delete) => {
+                if (self.notes_caret < self.notes_len) {
+                    const nxt = calc.notes.nextUtf8Boundary(doc, self.notes_caret);
+                    _ = calc.notes.deleteRange(&self.notes_buf, &self.notes_len, self.notes_caret, nxt);
+                    changed = true;
+                }
+            },
+            @as(S, c.XKB_KEY_Escape) => {
+                // Clear the current line (drawer Escape closes the panel
+                // before this handler is reached).
+                const li = calc.notes.lineIndexAt(doc, self.notes_caret);
+                const sp = calc.notes.lineBounds(doc, li);
+                if (sp.end > sp.start) {
+                    _ = calc.notes.deleteRange(&self.notes_buf, &self.notes_len, sp.start, sp.end);
+                    self.notes_caret = sp.start;
+                    changed = true;
+                }
+            },
+            @as(S, c.XKB_KEY_Left) => {
+                if (self.notes_caret > 0) {
+                    self.notes_caret = calc.notes.prevUtf8Boundary(doc, self.notes_caret);
+                    moved = true;
+                }
+            },
+            @as(S, c.XKB_KEY_Right) => {
+                if (self.notes_caret < self.notes_len) {
+                    self.notes_caret = calc.notes.nextUtf8Boundary(doc, self.notes_caret);
+                    moved = true;
+                }
+            },
+            @as(S, c.XKB_KEY_Up) => moved = self.notesMoveVertical(-1),
+            @as(S, c.XKB_KEY_Down) => moved = self.notesMoveVertical(1),
+            @as(S, c.XKB_KEY_Page_Up) => moved = self.notesMoveVertical(-6),
+            @as(S, c.XKB_KEY_Page_Down) => moved = self.notesMoveVertical(6),
+            @as(S, c.XKB_KEY_Home) => {
+                const li = calc.notes.lineIndexAt(doc, self.notes_caret);
+                self.notes_caret = calc.notes.lineBounds(doc, li).start;
+                moved = true;
+            },
+            @as(S, c.XKB_KEY_End) => {
+                const li = calc.notes.lineIndexAt(doc, self.notes_caret);
+                self.notes_caret = calc.notes.lineBounds(doc, li).end;
+                moved = true;
+            },
+            @as(S, c.XKB_KEY_Tab) => {
+                if (self.notesInsertBytes("  ")) changed = true;
             },
             else => {
+                var filtered: [128]u8 = undefined;
+                var fn_len: usize = 0;
                 var any = false;
                 for (text) |ch| {
-                    if (ch >= 0x20 and ch != 0x7f) {
-                        self.notesAppendByte(ch);
+                    if (ch >= 0x20 and ch != 0x7f and fn_len < filtered.len) {
+                        filtered[fn_len] = ch;
+                        fn_len += 1;
                         any = true;
                     }
                 }
                 if (!any) return false;
+                const mods = self.wl.mods();
+                if (mods.ctrl or mods.super) return false;
+                // Commit-first ordering: text-input-v3 already inserted this
+                // character; swallow the duplicate keyboard echo.
+                if (!self.notes_echo_from_key and self.notesEchoMatches(filtered[0..fn_len])) {
+                    self.notes_key_echo_len = 0;
+                    return true;
+                }
+                if (self.notesInsertBytes(filtered[0..fn_len])) {
+                    self.notesSetEcho(filtered[0..fn_len], true);
+                    changed = true;
+                } else {
+                    return false;
+                }
             },
         }
-        self.saveNotes();
-        self.full_dirty = true;
-        self.requestRedraw();
+        if (changed) {
+            self.notesEdited();
+        } else if (moved) {
+            self.notesClampCaret();
+            self.notesEnsureCaretVisible();
+            self.full_dirty = true;
+            self.requestRedraw();
+        } else {
+            return false;
+        }
         return true;
     }
 
@@ -2926,19 +3447,49 @@ pub const App = struct {
     /// IME-committed text (text-input-v3, §7.6): appends to the Notes
     /// editor or the active expression; ignored elsewhere.
     pub fn handleTextInput(self: *App, text: []const u8) void {
+        if (text.len == 0) return;
         if (self.mode == .notes or self.notes_open) {
-            for (text) |ch| {
-                if (ch >= 0x20 and ch != 0x7f) self.notesAppendByte(ch);
+            // wl_keyboard already inserts printable keys directly; when a
+            // text-input-v3 compositor echoes the same character via
+            // commit_string, swallow that duplicate instead of typing twice.
+            if (self.notes_echo_from_key and self.notesEchoMatches(text)) {
+                self.notes_key_echo_len = 0;
+                return;
             }
-            self.saveNotes();
-            self.full_dirty = true;
-            self.requestRedraw();
+            if (self.notesInsertCommitted(text)) {
+                self.notesSetEcho(text, false);
+                self.notesEdited();
+            }
             return;
         }
         if (self.calc.expr_active) {
             self.calc.exprAppend(text);
             self.markDisplay();
             self.requestRedraw();
+        }
+    }
+
+    /// IME delete_surrounding_text request (text-input-v3): delete UTF-8
+    /// codepoints around the notes caret, bounded to keep adversarial
+    /// before/after counts from looping.
+    pub fn handleTextDelete(self: *App, before: u32, after: u32) void {
+        if (!(self.mode == .notes or self.notes_open)) return;
+        self.notesClampCaret();
+        const text = self.notesText();
+        var start = self.notes_caret;
+        var b: u32 = @min(before, 256);
+        while (b > 0 and start > 0) : (b -= 1) {
+            start = calc.notes.prevUtf8Boundary(text, start);
+        }
+        var end = self.notes_caret;
+        var a: u32 = @min(after, 256);
+        while (a > 0 and end < self.notes_len) : (a -= 1) {
+            end = calc.notes.nextUtf8Boundary(text, end);
+        }
+        if (end > start) {
+            _ = calc.notes.deleteRange(&self.notes_buf, &self.notes_len, start, end);
+            self.notes_caret = start;
+            self.notesEdited();
         }
     }
 

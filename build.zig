@@ -79,6 +79,12 @@ pub fn build(b: *std.Build) void {
     solve_mod.addImport("decimal", decimal_mod);
     finance_mod.addImport("solve", solve_mod);
 
+    const notes_mod = b.createModule(.{
+        .root_source_file = b.path("src/engine/notes.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const calc_mod = b.createModule(.{
         .root_source_file = b.path("src/engine/calc_state.zig"),
         .target = target,
@@ -92,6 +98,7 @@ pub fn build(b: *std.Build) void {
     calc_mod.addImport("timecalc", timecalc_mod);
     calc_mod.addImport("finance", finance_mod);
     calc_mod.addImport("solve", solve_mod);
+    calc_mod.addImport("notes", notes_mod);
 
     // ── persistence + theme ────────────────────────────────────────────
     const persist_mod = b.createModule(.{

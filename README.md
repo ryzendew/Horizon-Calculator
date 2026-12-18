@@ -43,10 +43,13 @@ The mode rail on the left switches between nine views:
 - **Prog**: binary, octal, decimal and hexadecimal entry with 8/16/32/64-bit
   words, signed/unsigned modes, bitwise operations, shifts and a bit view.
 - **Conv**: unit and currency conversion.
-- **Notes**: a line-based scratchpad. Lines can be arithmetic, variable
-  assignments (`rent = 1450`), or solver commands (`solve x^2-2, 1`).
-  Notes can also be opened from the Notes button in the header as a
-  slide-over panel; in Basic mode the window widens to make room for it.
+- **Notes**: a notebook-styled editor with click-to-place caret, arrow-key
+  navigation and an optional variables sidebar. Lines can be arithmetic,
+  variable assignments (`rent = 1450`), or solver commands (`solve x^2-2, 1`).
+  Toolbar chips insert checkable todo items (`- [ ] task`, click the box to
+  tick it off) and pipe tables (`| a | b |`, with `+Row`, `+Col` and `-Row`
+  editing). Notes can also be opened from the Notes button in the header as a
+  slide-over notebook; in Basic mode the window widens to make room for it.
 - **Date**: date difference, age, weekday, day of year and date shifts, plus
   duration arithmetic.
 - **Fin**: TVM registers, amortization schedules, NPV and IRR.
