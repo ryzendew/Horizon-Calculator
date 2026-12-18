@@ -1,0 +1,33 @@
+# Maintainer: Horizon Calculator contributors
+pkgname=horizon-calculator
+pkgver=0.17.1
+pkgrel=1
+pkgdesc="Simple and Advanced calculator for Event Horizon (Wayland, CPU-only)"
+arch=('x86_64')
+depends=('wayland' 'xkbcommon' 'cairo')
+makedepends=('zig')
+source=()
+sha256sums=()
+
+build() {
+  # Pin the Zig version: the language still breaks between minors (§12).
+  local zigver
+  zigver=$(zig version)
+  if [ "$zigver" != "0.17.1" ]; then
+    echo "error: requires Zig 0.17.1 (found $zigver)" >&2
+    exit 1
+  fi
+  zig build -Doptimize=ReleaseFast \
+    --prefix "$pkgdir/usr" \
+    --cache-dir "$srcdir/.zig-cache" \
+    --global-cache-dir "$srcdir/.zig-global-cache"
+}
+
+package() {
+  install -Dm755 zig-out/bin/horizon-calc "$pkgdir/usr/bin/horizon-calc"
+  install -Dm755 zig-out/bin/horizon-calc-cli "$pkgdir/usr/bin/horizon-calc-cli"
+  install -Dm644 packaging/horizon-calculator.desktop \
+    "$pkgdir/usr/share/applications/horizon-calculator.desktop"
+  install -Dm644 packaging/Horizon-Calculator.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/horizon-calculator.svg"
+}

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Horizon Calculator
+GenericName=Calculator
+Comment=A CPU-only, pure-Zig Wayland calculator
+Exec=horizon-calc
+Icon=horizon-calculator
+Type=Application
+Categories=Utility;Calculator;
+StartupNotify=true
+Terminal=false
+StartupWMClass=horizon-calculator

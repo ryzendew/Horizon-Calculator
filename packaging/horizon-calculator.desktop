@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Calculator
+GenericName=Calculator
+Comment=Simple and Advanced calculator for Event Horizon
+Exec=horizon-calc
+Icon=horizon-calculator
+Terminal=false
+Categories=Utility;Calculator;
+StartupWMClass=horizon-calculator
