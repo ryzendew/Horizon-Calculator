@@ -88,9 +88,14 @@ fn cbPointerButton(ctx: *anyopaque, button: u32, pressed: bool) void {
 }
 
 fn cbKey(ctx: *anyopaque, key: u32, pressed: bool, sym: u32, text: []const u8) void {
-    _ = key;
     const app: *App = @ptrCast(@alignCast(ctx));
-    if (!pressed) return;
+    if (!pressed) {
+        app.notesKeyRepeatStop(key);
+        return;
+    }
+    // A new press supersedes any held repeat; only the newest repeatable
+    // notes key gets a repeat timer below.
+    app.cancelKeyRepeat();
     if (sym == c.XKB_KEY_F1) {
         app.toggleHelp();
         return;
@@ -141,7 +146,8 @@ fn cbKey(ctx: *anyopaque, key: u32, pressed: bool, sym: u32, text: []const u8) v
             return;
         }
     }
-    _ = app.onKey(sym, text);
+    const handled = app.onKey(sym, text);
+    if (handled and sym != c.XKB_KEY_Escape) app.notesKeyRepeatStart(key, sym);
 }
 
 fn cbPaste(ctx: *anyopaque, text: []const u8) void {
@@ -312,6 +318,7 @@ pub fn main() !void {
             app.saveNotes();
         }
         app.notes_caret = app.notes_len;
+        app.notesCaretBlinkReset();
     }
     {
         var vbuf: [8192]u8 = undefined;
@@ -465,7 +472,13 @@ pub fn main() !void {
         const busy = app.anim.active or app.pressAnimActive() or app.releaseAnimActive() or app.notesAnimActive() or demo_hover or (demo and (!demo_done or !demo2_done));
         // With the inotify palette watch active the loop can sleep
         // indefinitely while idle (0% CPU); otherwise fall back to 1s.
-        const timeout: i32 = if (busy) 16 else if (palette_watch.fd >= 0) -1 else 1000;
+        var timeout: i32 = if (busy) 16 else if (palette_watch.fd >= 0) -1 else 1000;
+        if (!busy) {
+            if (app.nextInputTimerInMs()) |due| {
+                const wait: i32 = @intCast(@min(@max(due, 1), 60_000));
+                if (timeout < 0 or wait < timeout) timeout = wait;
+            }
+        }
         _ = c.poll(&fds, poll_nfds, timeout);
         if (prepared and (fds[0].revents & c.POLLIN) != 0) {
             wayland.readEvents();
@@ -482,6 +495,8 @@ pub fn main() !void {
         // Advance the mode-switch animation (also drives the demo toggle).
         app.tickAnim();
         app.tickNotesDrawer();
+        app.tickKeyRepeat();
+        app.tickNotesCaretBlink();
         if (app.pressAnimActive() or app.releaseAnimActive()) app.requestRedraw();
         if (palette_watch.fd < 0 and App.nowMs() - app.matugen_last_check >= 1000) {
             app.matugen_last_check = App.nowMs();

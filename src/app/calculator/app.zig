@@ -24,12 +24,11 @@ pub const Mode = enum { simple, advanced, programmer, convert, notes, date, fin,
 pub const rail_w: f64 = 76.0;
 pub const rail_modes = [_]Mode{ .simple, .advanced, .programmer, .convert, .notes, .date, .fin, .stats, .time };
 
-/// Basic mode window size (300px content + rail) and its notes-expanded
-/// width: the drawer opens outward beside Basic instead of covering it.
+/// Basic mode window size (300px content + rail). The Notes drawer opens
+/// outward beside the active mode in every view instead of covering it.
 pub const basic_w: i32 = 376;
 pub const basic_h: i32 = 510;
-pub const notes_drawer_w: f64 = 340.0;
-pub const basic_notes_w: i32 = basic_w + 340 + 10;
+pub const notes_drawer_w: f64 = 480.0;
 
 pub fn modeLabel(m: Mode) []const u8 {
     return switch (m) {
@@ -70,6 +69,11 @@ fn modeDims(m: Mode) struct { w: i32, h: i32 } {
         .simple => .{ .w = basic_w, .h = basic_h },
         else => .{ .w = 840, .h = 560 },
     };
+}
+
+/// Window width once the Notes drawer is open outward beside mode `m`.
+pub fn notesExpandedWidth(m: Mode) i32 {
+    return modeDims(m).w + @as(i32, @intFromFloat(notes_drawer_w)) + 10;
 }
 
 fn easeOutCubic(t: f64) f64 {
@@ -180,6 +184,117 @@ pub fn noteLineHeight(line: []const u8) f64 {
     return notes_row_h;
 }
 
+/// Cached Cairo context used to measure notebook text for word wrapping.
+/// Kept separate from draw.zig's font cache so geometry, hit-testing and
+/// rendering all agree on the exact same line breaks.
+var note_measure_surface: ?*c.cairo_surface_t = null;
+var note_measure_cr: ?*c.cairo_t = null;
+var note_face_normal: ?*c.cairo_font_face_t = null;
+var note_face_bold: ?*c.cairo_font_face_t = null;
+
+fn notesMeasureWidth(s: []const u8, size: f64, bold: bool) f64 {
+    if (s.len == 0) return 0;
+    if (note_measure_cr == null) {
+        const surf = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, 1, 1) orelse return 0;
+        note_measure_surface = surf;
+        const cr = c.cairo_create(surf) orelse return 0;
+        note_measure_cr = cr;
+    }
+    const cr = note_measure_cr orelse return 0;
+    if (bold) {
+        if (note_face_bold == null) {
+            note_face_bold = c.cairo_toy_font_face_create("DejaVu Sans", c.CAIRO_FONT_SLANT_NORMAL, c.CAIRO_FONT_WEIGHT_BOLD);
+        }
+        if (note_face_bold) |f| c.cairo_set_font_face(cr, f);
+    } else {
+        if (note_face_normal == null) {
+            note_face_normal = c.cairo_toy_font_face_create("DejaVu Sans", c.CAIRO_FONT_SLANT_NORMAL, c.CAIRO_FONT_WEIGHT_NORMAL);
+        }
+        if (note_face_normal) |f| c.cairo_set_font_face(cr, f);
+    }
+    c.cairo_set_font_size(cr, size);
+    var buf: [512]u8 = undefined;
+    var n = @min(s.len, 511);
+    while (n > 0 and n < s.len and (s[n] & 0xC0) == 0x80) n -= 1;
+    @memcpy(buf[0..n], s[0..n]);
+    buf[n] = 0;
+    var te: c.cairo_text_extents_t = undefined;
+    c.cairo_text_extents(cr, @ptrCast(&buf[0]), &te);
+    return te.x_advance;
+}
+
+pub const NoteWrapSeg = struct { start: usize, end: usize, last: bool };
+
+/// Next visual row of a logical line, wrapped to `max_w` pixels at word
+/// boundaries (falling back to a hard break for long words). Segments are
+/// contiguous so caret offsets and click mapping stay simple.
+pub fn notesWrapNext(line: []const u8, start_in: usize, max_w: f64, size: f64, bold: bool) NoteWrapSeg {
+    const start = @min(start_in, line.len);
+    if (start >= line.len) return .{ .start = start, .end = line.len, .last = true };
+    const limit = @max(1.0, max_w);
+    var i = start;
+    var w: f64 = 0;
+    var fit_end = start;
+    var last_break: ?usize = null;
+    while (i < line.len) {
+        const nxt = calc.notes.nextUtf8Boundary(line, i);
+        const cw = notesMeasureWidth(line[i..nxt], size, bold);
+        if (i > start and w + cw > limit) break;
+        w += cw;
+        i = nxt;
+        fit_end = i;
+        const ch = line[nxt - 1];
+        if (ch == ' ' or ch == '\t' or ch == '-') last_break = i;
+    }
+    var end = fit_end;
+    if (i < line.len) {
+        if (last_break) |lb| {
+            if (lb > start and lb <= fit_end) end = lb;
+        }
+    } else {
+        end = line.len;
+    }
+    if (end <= start) end = calc.notes.nextUtf8Boundary(line, start);
+    return .{ .start = start, .end = end, .last = end >= line.len };
+}
+
+pub fn notesWrapRows(line: []const u8, max_w: f64, size: f64, bold: bool) usize {
+    var start: usize = 0;
+    var rows: usize = 0;
+    while (true) {
+        const seg = notesWrapNext(line, start, max_w, size, bold);
+        rows += 1;
+        if (seg.last or rows > line.len + 1) break;
+        start = seg.end;
+    }
+    return @max(1, rows);
+}
+
+pub fn notesWrapAtRow(line: []const u8, row_in: usize, max_w: f64, size: f64, bold: bool) NoteWrapSeg {
+    var start: usize = 0;
+    var row: usize = 0;
+    while (true) {
+        const seg = notesWrapNext(line, start, max_w, size, bold);
+        if (row >= row_in or seg.last) return seg;
+        start = seg.end;
+        row += 1;
+    }
+}
+
+fn notesCaretAtX(seg_text: []const u8, base_x: f64, x: f64) usize {
+    if (x <= base_x or seg_text.len == 0) return 0;
+    var p: usize = 0;
+    var w: f64 = 0;
+    while (p < seg_text.len) {
+        const nxt = calc.notes.nextUtf8Boundary(seg_text, p);
+        const cw = notesMeasureWidth(seg_text[p..nxt], 14, false);
+        if (x < base_x + w + cw * 0.5) break;
+        w += cw;
+        p = nxt;
+    }
+    return p;
+}
+
 pub fn isNoteToolId(id: Id) bool {
     return switch (id) {
         .note_todo, .note_table, .note_row_add, .note_col_add, .note_row_del => true,
@@ -223,16 +338,36 @@ fn kindOfSci(k: keys.SciKey) Kind {
 }
 
 pub const NotesGeom = struct {
+    /// Notebook page card (below the detached toolbar strip).
     x: f64,
     y: f64,
     w: f64,
     h: f64,
+    /// Toolbar strip above the page card; kept out of the text field so the
+    /// chips never sit over the notebook paper.
+    toolbar_x: f64,
+    toolbar_y: f64,
+    toolbar_w: f64,
     content_x: f64,
     text_x: f64,
     text_right: f64,
     paper_y: f64,
     paper_h: f64,
     paper_bottom: f64,
+};
+
+
+/// Wrapped layout of one logical notebook line. `res_buf` supplied to
+/// `notesLineLayout` holds the right-aligned math result when `has_result`.
+pub const NotesLineLayout = struct {
+    rows: usize = 1,
+    x0: f64 = 0,
+    wrap_w: f64 = 0,
+    height: f64 = notes_row_h,
+    has_result: bool = false,
+    res_len: usize = 0,
+    res_size: f64 = 12.0,
+    res_w: f64 = 0,
 };
 
 pub const App = struct {
@@ -286,6 +421,9 @@ pub const App = struct {
     zone_result: calc.timecalc.ZoneOutcome = .{ .err = .unknown_zone },
     help_open: bool = false,
     notes_open: bool = false,
+    /// True while the window has been widened outward to host the notes
+    /// drawer; the current mode keeps its original layout width meanwhile.
+    notes_expanded: bool = false,
     notes_anim_t0: i64 = 0,
     notes_anim_dur: i64 = 200,
     hist_hover: ?usize = null,
@@ -380,6 +518,14 @@ pub const App = struct {
     notes_key_echo_len: usize = 0,
     notes_key_echo_ms: i64 = 0,
     notes_echo_from_key: bool = false,
+    /// Blinking caret state (monotonic clock; reset on editing/navigation).
+    notes_caret_blink_on: bool = true,
+    notes_caret_blink_at: i64 = 0,
+    /// Client-side key repeat (Wayland compositors only send repeat_info;
+    /// clients own the repeat timer).
+    key_repeat_active: bool = false,
+    key_repeat_key: u32 = 0,
+    key_repeat_next_ms: i64 = 0,
     reduce_motion: bool = false,
 
     /// Partial-damage repaint tracking (logical coords). Hover/press/value
@@ -443,6 +589,14 @@ pub const App = struct {
 
     pub fn requestRedraw(self: *App) void {
         self.needs_redraw = true;
+    }
+
+    /// Width available to the calculator UI itself. When the Notes drawer
+    /// expands the window outward, the appended strip belongs to the drawer
+    /// so the active mode keeps its normal layout width.
+    pub fn contentWidth(self: *const App) f64 {
+        if (self.notes_expanded) return @floatFromInt(modeDims(self.mode).w);
+        return @floatFromInt(self.width);
     }
 
     pub fn markDirty(self: *App, x: f64, y: f64, w: f64, h: f64) void {
@@ -573,7 +727,7 @@ pub const App = struct {
     }
 
     fn layoutSimple(self: *App) void {
-        const wf: f64 = @floatFromInt(self.width);
+        const wf: f64 = self.contentWidth();
         const hf: f64 = @floatFromInt(self.height);
         const rx: f64 = rail_w;
         // Keep the Basic calculator at its native 300px content width even
@@ -618,7 +772,7 @@ pub const App = struct {
 
     fn layoutProgrammer(self: *App) void {
         self.sidebar_w = 0;
-        const wf: f64 = @floatFromInt(self.width);
+        const wf: f64 = self.contentWidth();
         const hf: f64 = @floatFromInt(self.height);
         const rx: f64 = rail_w;
         const aw: f64 = wf - rx;
@@ -726,13 +880,13 @@ pub const App = struct {
 
     fn layoutNotesToolbar(self: *App) void {
         const g = self.notesPageGeom();
-        const x0 = g.content_x + 4.0;
-        const avail = g.x + g.w - 8.0 - x0;
+        const x0 = g.toolbar_x + 2.0;
+        const avail = g.toolbar_w - 4.0;
         if (avail < 60.0) return;
         const gap: f64 = 4.0;
         const bw = @max(20.0, (avail - 4.0 * gap) / 5.0);
-        const by = g.y + notes_header_h + 2.0;
         const bh = notes_toolbar_h - 6.0;
+        const by = g.toolbar_y + (notes_toolbar_h - bh) / 2.0;
         const text = self.notesText();
         const li = calc.notes.lineIndexAt(text, self.notes_caret);
         const in_table = calc.notes.tableBlockAt(text, li) != null;
@@ -746,7 +900,7 @@ pub const App = struct {
 
     fn layoutDate(self: *App) void {
         self.sidebar_w = 0;
-        const wf: f64 = @floatFromInt(self.width);
+        const wf: f64 = self.contentWidth();
         const rx: f64 = rail_w;
         const aw: f64 = wf - rx;
         const gap: f64 = 10;
@@ -772,7 +926,7 @@ pub const App = struct {
 
     fn layoutTime(self: *App) void {
         self.sidebar_w = 0;
-        const wf: f64 = @floatFromInt(self.width);
+        const wf: f64 = self.contentWidth();
         const rx: f64 = rail_w;
         const aw: f64 = wf - rx;
         const gap: f64 = 10;
@@ -815,7 +969,7 @@ pub const App = struct {
 
     fn layoutFin(self: *App) void {
         self.sidebar_w = 0;
-        const wf: f64 = @floatFromInt(self.width);
+        const wf: f64 = self.contentWidth();
         const rx: f64 = rail_w;
         const aw: f64 = wf - rx;
         const gap: f64 = 8;
@@ -854,7 +1008,7 @@ pub const App = struct {
 
     fn layoutStats(self: *App) void {
         self.sidebar_w = 0;
-        const wf: f64 = @floatFromInt(self.width);
+        const wf: f64 = self.contentWidth();
         const rx: f64 = rail_w;
         const aw: f64 = wf - rx;
         const gap: f64 = 8;
@@ -887,7 +1041,7 @@ pub const App = struct {
 
     fn layoutConvert(self: *App) void {
         self.sidebar_w = 0;
-        const wf: f64 = @floatFromInt(self.width);
+        const wf: f64 = self.contentWidth();
         const hf: f64 = @floatFromInt(self.height);
         const rx: f64 = rail_w;
         const aw: f64 = wf - rx;
@@ -933,7 +1087,7 @@ pub const App = struct {
     }
 
     fn layoutAdvanced(self: *App) void {
-        const wf: f64 = @floatFromInt(self.width);
+        const wf: f64 = self.contentWidth();
         const hf: f64 = @floatFromInt(self.height);
         const rx: f64 = rail_w;
 
@@ -1019,35 +1173,28 @@ pub const App = struct {
             if (f < self.button_count) self.markButton(f);
         }
         if (self.notes_open or self.notesAnimActive()) {
-            // Slide-over notes panel: header controls and notebook toolbar
-            // buttons stay hoverable; todo checkboxes show a pointer cursor.
-            const dh = self.hitTest(x, y);
-            var keep: ?usize = null;
-            if (dh) |hi| {
-                const b = &self.buttons[hi];
-                if (b.y < self.titleH()) {
-                    switch (b.id) {
-                        .notes_btn, .close, .minimize, .zoom => keep = hi,
-                        else => {},
-                    }
-                } else if (self.notes_open and isNoteToolId(b.id)) {
-                    keep = hi;
+            const nr = self.notesDrawerRect();
+            const in_panel = x >= nr.x and x < nr.x + nr.w and y >= nr.y and y < nr.y + nr.h;
+            if (in_panel) {
+                // Notebook toolbar buttons stay hoverable and todo checkboxes
+                // show a pointer cursor. Everything outside the panel
+                // (including the whole header) uses the normal app hover.
+                const dh = self.hitTest(x, y);
+                var keep: ?usize = null;
+                if (dh) |hi| {
+                    const b = &self.buttons[hi];
+                    if (self.notes_open and isNoteToolId(b.id)) keep = hi;
                 }
+                if (keep != self.hover) {
+                    if (self.hover) |old| self.markButton(old);
+                    self.hover = keep;
+                    if (keep) |n| self.markButton(n);
+                    self.requestRedraw();
+                }
+                const over_cb = self.notes_open and self.notesHoverCheckbox(x, y);
+                self.wl.setCursor(if (keep != null or over_cb) "pointer" else "left_ptr");
+                return;
             }
-            if (keep != self.hover) {
-                if (self.hover) |old| self.markButton(old);
-                self.hover = keep;
-                if (keep) |n| self.markButton(n);
-                self.requestRedraw();
-            }
-            const over_cb = self.notes_open and self.notesHoverCheckbox(x, y);
-            self.wl.setCursor(if (keep != null or over_cb) "pointer" else "left_ptr");
-            if (self.hist_hover != null) {
-                self.hist_hover = null;
-                self.markSidebar();
-                self.requestRedraw();
-            }
-            return;
         }
         const h = self.hitTest(x, y);
         if (h != self.hover) {
@@ -1156,7 +1303,7 @@ pub const App = struct {
         if (button == 0x111) { // BTN_RIGHT: display context menu (§6.1)
             if (!pressed) return;
             if (self.notes_open or self.notesAnimActive()) return;
-            const wf: f64 = @floatFromInt(self.width);
+            const wf: f64 = self.contentWidth();
             const hf: f64 = @floatFromInt(self.height);
             const dy0 = self.titleH();
             const dh = self.dispH();
@@ -1216,22 +1363,22 @@ pub const App = struct {
                 if (self.hitTest(self.mouse_x, self.mouse_y)) |hi| {
                     const hb = &self.buttons[hi];
                     if (hb.y < self.titleH()) {
-                        switch (hb.id) {
-                            .notes_btn, .close, .minimize, .zoom => allow = true,
-                            else => {},
-                        }
+                        // All header controls and the empty header drag area
+                        // stay interactive. Only the Notes button toggles the
+                        // drawer; clicking the rest of the header must not
+                        // dismiss it.
+                        allow = true;
                     } else if (self.notes_open and isNoteToolId(hb.id)) {
                         allow = true;
                     }
                 }
-                if (!allow) {
-                    if (self.notes_open and in_panel) {
-                        _ = self.notesClickAt(self.mouse_x, self.mouse_y);
-                    } else if (!in_panel) {
-                        self.setNotesDrawer(false);
-                    }
+                if (in_panel and !allow) {
+                    if (self.notes_open) _ = self.notesClickAt(self.mouse_x, self.mouse_y);
                     return;
                 }
+                // Clicks outside the panel fall through to normal app
+                // handling (buttons, mode rail, window drag) without closing
+                // the notes drawer.
             }
             // Advanced history sidebar: click a row to load its result.
             if (self.historyEntryAt(self.mouse_x, self.mouse_y)) |idx| {
@@ -1475,7 +1622,7 @@ pub const App = struct {
 
     /// Simple-mode history popover geometry (§6.6: 260x300 under toolbar).
     pub fn histPopRect(self: *const App) PopRect {
-        const wf: f64 = @floatFromInt(self.width);
+        const wf: f64 = self.contentWidth();
         return .{ .x = wf - 276, .y = self.titleH() + 8, .w = 260, .h = 300 };
     }
 
@@ -1523,38 +1670,48 @@ pub const App = struct {
         };
     }
 
-    /// Notebook page geometry shared by layout, pointer hit-testing and
-    /// draw.zig. When the slide-over drawer is open the page lives inside it;
-    /// otherwise it occupies the Notes-mode content area beside the sidebar.
+    /// Notebook geometry shared by layout, pointer hit-testing and draw.zig.
+    /// The toolbar strip sits above the page card, and the editable paper
+    /// starts below the page header. When the slide-over drawer is open the
+    /// whole notebook lives inside it; otherwise it occupies the Notes-mode
+    /// content area beside the variables sidebar.
     pub fn notesPageGeom(self: *const App) NotesGeom {
-        var px: f64 = 0;
-        var py: f64 = 0;
-        var pw: f64 = 0;
-        var ph: f64 = 0;
+        var ax: f64 = 0;
+        var ay: f64 = 0;
+        var aw: f64 = 0;
+        var ah: f64 = 0;
         if (self.notes_open) {
             const r = self.notesDrawerRect();
-            px = r.x + 8.0;
-            py = r.y + 8.0;
-            pw = @max(0.0, r.w - 16.0);
-            ph = @max(0.0, r.h - 16.0);
+            ax = r.x + 8.0;
+            ay = r.y + 8.0;
+            aw = @max(0.0, r.w - 16.0);
+            ah = @max(0.0, r.h - 16.0);
         } else {
-            const wf: f64 = @floatFromInt(self.width);
+            const wf: f64 = self.contentWidth();
             const hf: f64 = @floatFromInt(self.height);
-            px = rail_w + self.sidebar_w + 4.0;
-            py = self.titleH() + self.dispH() + 8.0;
-            pw = @max(0.0, wf - px - 10.0);
-            ph = @max(0.0, hf - py - 10.0);
+            ax = rail_w + self.sidebar_w + 4.0;
+            ay = self.titleH() + self.dispH() + 8.0;
+            aw = @max(0.0, wf - ax - 10.0);
+            ah = @max(0.0, hf - ay - 10.0);
         }
+        const toolbar_gap: f64 = 6.0;
+        const px = ax;
+        const py = ay + notes_toolbar_h + toolbar_gap;
+        const pw = aw;
+        const ph = @max(0.0, ah - notes_toolbar_h - toolbar_gap);
         const content_x = px + notes_binding_w;
         const text_x = content_x + notes_margin_w;
         const text_right = @max(text_x + 24.0, px + pw - 14.0);
-        const paper_y = py + notes_header_h + notes_toolbar_h;
-        const paper_h = @max(0.0, ph - notes_header_h - notes_toolbar_h);
+        const paper_y = py + notes_header_h;
+        const paper_h = @max(0.0, ph - notes_header_h);
         return .{
             .x = px,
             .y = py,
             .w = pw,
             .h = ph,
+            .toolbar_x = ax,
+            .toolbar_y = ay,
+            .toolbar_w = aw,
             .content_x = content_x,
             .text_x = text_x,
             .text_right = text_right,
@@ -1568,7 +1725,7 @@ pub const App = struct {
         if (self.notes_caret > self.notes_len) self.notes_caret = self.notes_len;
     }
 
-    /// Keep the caret line inside the notebook paper viewport.
+    /// Keep the caret's visual row inside the notebook paper viewport.
     pub fn notesEnsureCaretVisible(self: *App) void {
         const g = self.notesPageGeom();
         const view_h = @max(1.0, g.paper_h - 24.0);
@@ -1576,29 +1733,32 @@ pub const App = struct {
         const caret = @min(self.notes_caret, self.notes_len);
         const target = calc.notes.lineIndexAt(text, caret);
         const cnt = calc.notes.lineCount(text);
-        var top_h: f64 = 0;
-        var line_h: f64 = notes_row_h;
+        var caret_top: f64 = 0;
+        var caret_h: f64 = notes_row_h;
         var total: f64 = 0;
         var i: usize = 0;
         while (i < cnt) : (i += 1) {
             const sp = calc.notes.lineBounds(text, i);
-            const h = noteLineHeight(text[sp.start..sp.end]);
+            const line = text[sp.start..sp.end];
+            var rbuf: [48]u8 = undefined;
+            const lay = self.notesLineLayout(line, g, &rbuf);
             if (i == target) {
-                line_h = h;
-            } else if (i < target) {
-                top_h += h;
+                const row = self.notesLineCaretRow(line, sp.start, lay);
+                caret_top = total + @as(f64, @floatFromInt(row)) * notes_row_h;
+                caret_h = if (calc.notes.isTableLine(line)) lay.height else notes_row_h;
             }
-            total += h;
+            total += lay.height;
         }
         const max_scroll = @max(0.0, total - view_h);
-        if (top_h < self.notes_scroll) self.notes_scroll = top_h;
-        if (top_h + line_h > self.notes_scroll + view_h) self.notes_scroll = top_h + line_h - view_h;
+        if (caret_top < self.notes_scroll) self.notes_scroll = caret_top;
+        if (caret_top + caret_h > self.notes_scroll + view_h) self.notes_scroll = caret_top + caret_h - view_h;
         self.notes_scroll = std.math.clamp(self.notes_scroll, 0.0, max_scroll);
     }
 
     fn notesEdited(self: *App) void {
         self.notesClampCaret();
         self.notesEnsureCaretVisible();
+        self.notesCaretBlinkReset();
         self.saveNotes();
         self.full_dirty = true;
         self.requestRedraw();
@@ -1737,10 +1897,12 @@ pub const App = struct {
         while (i < cnt and yy < g.paper_bottom) : (i += 1) {
             const sp = calc.notes.lineBounds(text, i);
             const line = text[sp.start..sp.end];
-            const h = noteLineHeight(line);
+            var rbuf: [48]u8 = undefined;
+            const lay = self.notesLineLayout(line, g, &rbuf);
+            const h = lay.height;
             if (y >= yy and y < yy + h and calc.notes.parseTodo(line) != null) {
                 const cb_x = g.text_x;
-                const cb_y = yy + h / 2.0 - notes_checkbox_size / 2.0;
+                const cb_y = yy + notes_row_h / 2.0 - notes_checkbox_size / 2.0;
                 return x >= cb_x - 4.0 and x < cb_x + notes_checkbox_size + 4.0 and
                     y >= cb_y - 4.0 and y < cb_y + notes_checkbox_size + 4.0;
             }
@@ -1764,7 +1926,9 @@ pub const App = struct {
         while (i < cnt) : (i += 1) {
             const sp = calc.notes.lineBounds(text, i);
             const line = text[sp.start..sp.end];
-            const h = noteLineHeight(line);
+            var rbuf: [48]u8 = undefined;
+            const lay = self.notesLineLayout(line, g, &rbuf);
+            const h = lay.height;
             if (y >= yy and y < yy + h) {
                 if (calc.notes.isTableLine(line)) {
                     if (calc.notes.isTableSeparator(line)) {
@@ -1801,7 +1965,7 @@ pub const App = struct {
                     }
                 } else if (calc.notes.parseTodo(line)) |info| {
                     const cb_x = g.text_x;
-                    const cb_y = yy + h / 2.0 - notes_checkbox_size / 2.0;
+                    const cb_y = yy + notes_row_h / 2.0 - notes_checkbox_size / 2.0;
                     if (x >= cb_x - 4.0 and x < cb_x + notes_checkbox_size + 4.0 and
                         y >= cb_y - 4.0 and y < cb_y + notes_checkbox_size + 4.0)
                     {
@@ -1812,29 +1976,26 @@ pub const App = struct {
                         }
                     }
                     const base = g.text_x + notes_todo_text_dx;
-                    const content_start = sp.start + @min(info.text_start, line.len);
-                    const cfl = @floor((x - base) / notes_char_w + 0.5);
-                    const want: usize = if (x <= base or cfl <= 0) 0 else @intFromFloat(@min(cfl, 512.0));
-                    var p = content_start;
-                    var k: usize = 0;
-                    while (k < want and p < sp.end) : (k += 1) {
-                        p = calc.notes.nextUtf8Boundary(text[0..sp.end], p);
-                    }
-                    if (p > sp.end) p = sp.end;
-                    self.notes_caret = p;
+                    const content_off = @min(info.text_start, line.len);
+                    const content = line[content_off..];
+                    const content_start = sp.start + content_off;
+                    const row_f = @floor((y - yy) / notes_row_h);
+                    const max_row: f64 = @floatFromInt(if (lay.rows > 0) lay.rows - 1 else 0);
+                    const row: usize = if (row_f <= 0) 0 else @intFromFloat(@min(row_f, max_row));
+                    const seg = notesWrapAtRow(content, row, lay.wrap_w, 14, false);
+                    const local = notesCaretAtX(content[seg.start..seg.end], base, x);
+                    self.notes_caret = content_start + seg.start + local;
                 } else {
-                    const cfl = @floor((x - g.text_x) / notes_char_w + 0.5);
-                    const want: usize = if (x <= g.text_x or cfl <= 0) 0 else @intFromFloat(@min(cfl, 512.0));
-                    var p = sp.start;
-                    var k: usize = 0;
-                    while (k < want and p < sp.end) : (k += 1) {
-                        p = calc.notes.nextUtf8Boundary(text[0..sp.end], p);
-                    }
-                    if (p > sp.end) p = sp.end;
-                    self.notes_caret = p;
+                    const row_f = @floor((y - yy) / notes_row_h);
+                    const max_row: f64 = @floatFromInt(if (lay.rows > 0) lay.rows - 1 else 0);
+                    const row: usize = if (row_f <= 0) 0 else @intFromFloat(@min(row_f, max_row));
+                    const seg = notesWrapAtRow(line, row, lay.wrap_w, 14, false);
+                    const local = notesCaretAtX(line[seg.start..seg.end], g.text_x, x);
+                    self.notes_caret = sp.start + seg.start + local;
                 }
                 self.notesClampCaret();
                 self.notesEnsureCaretVisible();
+                self.notesCaretBlinkReset();
                 self.full_dirty = true;
                 self.requestRedraw();
                 return true;
@@ -1844,6 +2005,7 @@ pub const App = struct {
         }
         self.notes_caret = self.notes_len;
         self.notesEnsureCaretVisible();
+        self.notesCaretBlinkReset();
         self.full_dirty = true;
         self.requestRedraw();
         return true;
@@ -1866,24 +2028,28 @@ pub const App = struct {
     pub fn setNotesDrawer(self: *App, open: bool) void {
         if (self.notes_open == open) return;
         const dur: i64 = if (self.reduce_motion) 0 else 200;
-        if (self.mode == .simple) {
-            if (open) {
-                // Basic opens the drawer outward: widen the window to make
-                // room beside the calculator instead of covering it.
-                self.wl.setFixedSize(basic_notes_w, basic_h);
-                self.wl.applySize(basic_notes_w, basic_h);
-            } else if (dur == 0) {
-                self.wl.setFixedSize(basic_w, basic_h);
-                self.wl.applySize(basic_w, basic_h);
-            }
-        }
+        const dims = modeDims(self.mode);
         self.notes_open = open;
         self.notes_anim_t0 = nowMs();
         self.notes_anim_dur = dur;
         self.hover = null;
         if (open) {
+            // Open outward in every mode: widen the fixed-size window to
+            // make room beside the active content instead of covering it.
+            const open_w = notesExpandedWidth(self.mode);
+            self.notes_expanded = true;
+            self.wl.setFixedSize(open_w, dims.h);
+            self.wl.applySize(open_w, dims.h);
             self.notesClampCaret();
             self.notesEnsureCaretVisible();
+            self.notesCaretBlinkReset();
+        } else {
+            self.cancelKeyRepeat();
+            if (dur == 0) {
+                self.notes_expanded = false;
+                self.wl.setFixedSize(dims.w, dims.h);
+                self.wl.applySize(dims.w, dims.h);
+            }
         }
         self.full_dirty = true;
         self.relayout();
@@ -1902,10 +2068,12 @@ pub const App = struct {
             self.requestRedraw();
         } else if (self.notes_anim_dur > 0) {
             self.notes_anim_dur = 0;
-            if (self.mode == .simple and !self.notes_open and self.width > basic_w) {
-                // Panel finished sliding out: collapse the Basic window back.
-                self.wl.setFixedSize(basic_w, basic_h);
-                self.wl.applySize(basic_w, basic_h);
+            if (self.notes_expanded and !self.notes_open) {
+                // Panel finished sliding out: collapse the window back.
+                const dims = modeDims(self.mode);
+                self.notes_expanded = false;
+                self.wl.setFixedSize(dims.w, dims.h);
+                self.wl.applySize(dims.w, dims.h);
             }
             self.full_dirty = true;
             self.requestRedraw();
@@ -1952,10 +2120,19 @@ pub const App = struct {
 
     fn startAnim(self: *App, target: Mode) void {
         self.full_dirty = true;
+        self.cancelKeyRepeat();
         // Mode changes dismiss the slide-over notes panel.
         self.notes_open = false;
         self.notes_anim_dur = 0;
         self.notes_anim_t0 = nowMs();
+        if (self.notes_expanded) {
+            // Collapse the notes extension before animating from the current
+            // mode's normal size to the target mode.
+            const cur_dims = modeDims(self.mode);
+            self.notes_expanded = false;
+            self.wl.setFixedSize(cur_dims.w, cur_dims.h);
+            self.wl.applySize(cur_dims.w, cur_dims.h);
+        }
         self.hover = null;
         const dims = modeDims(target);
         const cur = self.animDims();
@@ -1967,6 +2144,7 @@ pub const App = struct {
         if (target == .notes) {
             self.notesClampCaret();
             self.notesEnsureCaretVisible();
+            self.notesCaretBlinkReset();
         }
         if (target != .advanced and target != .simple) {
             if (self.calc.expr_active) _ = self.calc.evalExpr();
@@ -3208,7 +3386,7 @@ pub const App = struct {
     }
 
     fn focusStep(self: *App, dir: FocusDir) bool {
-        var ox: f64 = @as(f64, @floatFromInt(self.width)) / 2;
+        var ox: f64 = self.contentWidth() / 2;
         var oy: f64 = @as(f64, @floatFromInt(self.height)) / 2;
         if (self.focus) |f| {
             if (f < self.button_count) {
@@ -3258,8 +3436,227 @@ pub const App = struct {
         }
     }
 
+    pub const notes_caret_blink_ms: i64 = 530;
+
+    pub fn notesActive(self: *const App) bool {
+        return self.mode == .notes or self.notes_open;
+    }
+
+    /// Show the caret immediately and restart its blink-off interval.
+    pub fn notesCaretBlinkReset(self: *App) void {
+        self.notes_caret_blink_on = true;
+        self.notes_caret_blink_at = nowMs() + notes_caret_blink_ms;
+    }
+
+    pub fn notesCaretVisible(self: *const App) bool {
+        if (self.reduce_motion or self.ime_len > 0) return true;
+        return self.notes_caret_blink_on;
+    }
+
+    fn notesCaretBlinkActive(self: *const App) bool {
+        return !self.reduce_motion and self.notesActive();
+    }
+
+    /// Drive the 530 ms on/off caret blink. Runs from the main loop timer;
+    /// marks a full redraw only on the frame where visibility changes.
+    pub fn tickNotesCaretBlink(self: *App) void {
+        if (!self.notesCaretBlinkActive()) {
+            if (!self.notes_caret_blink_on) {
+                self.notes_caret_blink_on = true;
+                self.full_dirty = true;
+                self.requestRedraw();
+            }
+            self.notes_caret_blink_at = 0;
+            return;
+        }
+        const now = nowMs();
+        if (self.notes_caret_blink_at == 0) {
+            self.notes_caret_blink_at = now + notes_caret_blink_ms;
+            return;
+        }
+        if (now >= self.notes_caret_blink_at) {
+            self.notes_caret_blink_on = !self.notes_caret_blink_on;
+            self.notes_caret_blink_at = now + notes_caret_blink_ms;
+            self.full_dirty = true;
+            self.requestRedraw();
+        }
+    }
+
+    pub fn cancelKeyRepeat(self: *App) void {
+        self.key_repeat_active = false;
+    }
+
+    /// Start repeating a held key after the compositor's repeat delay.
+    pub fn notesKeyRepeatStart(self: *App, key: u32, sym: u32) void {
+        if (!self.notesActive() or self.help_open) return;
+        if (sym == @as(c.xkb_keysym_t, c.XKB_KEY_Escape)) return;
+        if (self.wl.repeatRate() <= 0) return;
+        self.key_repeat_active = true;
+        self.key_repeat_key = key;
+        const delay: i64 = @max(0, @as(i64, self.wl.repeatDelay()));
+        self.key_repeat_next_ms = nowMs() + delay;
+    }
+
+    pub fn notesKeyRepeatStop(self: *App, key: u32) void {
+        if (self.key_repeat_active and self.key_repeat_key == key) {
+            self.key_repeat_active = false;
+        }
+    }
+
+    /// Emit one repeat event when due, re-translating the held keycode via
+    /// xkb so modifier changes are respected. Stops on release/focus loss or
+    /// when the repeated key becomes a no-op (e.g. Backspace at position 0).
+    pub fn tickKeyRepeat(self: *App) void {
+        if (!self.key_repeat_active) return;
+        if (!self.notesActive() or self.help_open or !self.wl.keyboardFocused()) {
+            self.key_repeat_active = false;
+            return;
+        }
+        const rate = self.wl.repeatRate();
+        if (rate <= 0) {
+            self.key_repeat_active = false;
+            return;
+        }
+        const now = nowMs();
+        if (now < self.key_repeat_next_ms) return;
+        var buf: [64]u8 = undefined;
+        const info = self.wl.translateKey(self.key_repeat_key, &buf);
+        if (info.sym == @as(c.xkb_keysym_t, c.XKB_KEY_Escape)) {
+            self.key_repeat_active = false;
+            return;
+        }
+        const handled = self.onKeyNotes(info.sym, buf[0..info.len]);
+        if (!handled) {
+            self.key_repeat_active = false;
+            return;
+        }
+        const interval: i64 = @max(1, @divTrunc(1000, @max(1, @min(rate, 1000))));
+        self.key_repeat_next_ms = now + interval;
+    }
+
+    /// Earliest input timer deadline for poll() (ms from now), or null when
+    /// nothing time-driven is pending. Keeps the idle loop asleep.
+    pub fn nextInputTimerInMs(self: *const App) ?i64 {
+        const now = nowMs();
+        var best: ?i64 = null;
+        const repeat_ok = self.notesActive() and !self.help_open and self.wl.keyboardFocused() and self.wl.repeatRate() > 0;
+        if (self.key_repeat_active) {
+            const d: i64 = if (repeat_ok) @max(0, self.key_repeat_next_ms - now) else 0;
+            best = if (best) |b| @min(b, d) else d;
+        }
+        if (self.notesCaretBlinkActive()) {
+            const d: i64 = if (self.notes_caret_blink_at == 0) 0 else @max(0, self.notes_caret_blink_at - now);
+            best = if (best) |b| @min(b, d) else d;
+        }
+        return best;
+    }
+
     pub fn notesText(self: *const App) []const u8 {
         return self.notes_buf[0..self.notes_len];
+    }
+
+    /// Evaluate a plain note line to its right-aligned preview value.
+    pub fn notesLineResult(self: *const App, line: []const u8, buf: []u8) ?[]const u8 {
+        const trimmed = std.mem.trim(u8, line, " \t");
+        if (trimmed.len == 0) return null;
+        var vbuf: [16]parser.Var = undefined;
+        const views = self.calc.varViews(&vbuf);
+        if (std.mem.startsWith(u8, trimmed, "solve")) {
+            const outcome = calc.solve.evalSolveText(trimmed[5..], self.calc.angle, self.calc.percent_apple, views, self.calc.decimal_comma) orelse return null;
+            return switch (outcome) {
+                .root => |root| engine.Decimal.fromFloat(root).format(buf),
+                else => null,
+            };
+        }
+        var expr = trimmed;
+        if (std.mem.indexOfScalar(u8, trimmed, '=')) |eq| {
+            const lhs = std.mem.trim(u8, trimmed[0..eq], " \t");
+            const rhs = std.mem.trim(u8, trimmed[eq + 1 ..], " \t");
+            if (calc.Calc.validVarName(lhs) and rhs.len > 0) expr = rhs;
+        }
+        return switch (parser.evalWithVars(expr, self.calc.angle, self.calc.percent_apple, views, self.calc.decimal_comma)) {
+            .value => |v| v.format(buf),
+            .err => null,
+        };
+    }
+
+    /// Shared notebook line layout: word wraps long text/todos, reserves a
+    /// right-hand result column for math lines, and keeps tables on their
+    /// fixed grid rows. Used by drawing, scrolling and pointer hit-testing.
+    pub fn notesLineLayout(self: *const App, line: []const u8, g: NotesGeom, res_buf: []u8) NotesLineLayout {
+        if (calc.notes.isTableLine(line)) {
+            return .{
+                .rows = 1,
+                .x0 = g.text_x,
+                .wrap_w = @max(24.0, g.text_right - g.text_x),
+                .height = noteLineHeight(line),
+            };
+        }
+        if (calc.notes.parseTodo(line)) |info| {
+            const x0 = g.text_x + notes_todo_text_dx;
+            const avail = @max(24.0, g.text_right - x0);
+            const start = @min(info.text_start, line.len);
+            const rows = notesWrapRows(line[start..], avail, 14, false);
+            return .{
+                .rows = rows,
+                .x0 = x0,
+                .wrap_w = avail,
+                .height = @as(f64, @floatFromInt(rows)) * notes_row_h,
+            };
+        }
+        const avail = @max(24.0, g.text_right - g.text_x);
+        const res_opt = if (std.mem.trim(u8, line, " \t").len > 0) self.notesLineResult(line, res_buf) else null;
+        var has_result = false;
+        var res_len: usize = 0;
+        var res_size: f64 = 12.0;
+        var res_w: f64 = 0;
+        if (res_opt) |res| {
+            has_result = true;
+            res_len = res.len;
+            res_w = notesMeasureWidth(res, res_size, false);
+            const max_res = @max(40.0, avail * 0.48);
+            if (res_w > max_res and res_w > 0) {
+                res_size = @max(8.0, res_size * max_res / res_w);
+                res_w = notesMeasureWidth(res, res_size, false);
+            }
+        }
+        const reserve = if (has_result) @min(avail * 0.55, res_w + 10.0) else 0.0;
+        const wrap_w = @max(24.0, avail - reserve);
+        const rows = notesWrapRows(line, wrap_w, 14, false);
+        return .{
+            .rows = rows,
+            .x0 = g.text_x,
+            .wrap_w = wrap_w,
+            .height = @as(f64, @floatFromInt(rows)) * notes_row_h,
+            .has_result = has_result,
+            .res_len = res_len,
+            .res_size = res_size,
+            .res_w = res_w,
+        };
+    }
+
+    /// Visual row index of the caret within a wrapped logical line.
+    fn notesLineCaretRow(self: *const App, line: []const u8, line_start: usize, lay: NotesLineLayout) usize {
+        if (lay.rows <= 1 or calc.notes.isTableLine(line)) return 0;
+        const caret = @min(self.notes_caret, self.notes_len);
+        if (caret <= line_start) return 0;
+        if (caret >= line_start + line.len) return lay.rows - 1;
+        var content_start: usize = 0;
+        var content = line;
+        if (calc.notes.parseTodo(line)) |info| {
+            content_start = @min(info.text_start, line.len);
+            content = line[content_start..];
+        }
+        if (caret <= line_start + content_start) return 0;
+        const rel = caret - line_start - content_start;
+        var row: usize = 0;
+        var start: usize = 0;
+        while (true) {
+            const seg = notesWrapNext(content, start, lay.wrap_w, 14, false);
+            if (rel < seg.end or seg.last) return row;
+            start = seg.end;
+            row += 1;
+        }
     }
 
     /// Persist notes as TOML in ~/.config/horizon-calculator/notes.toml.
@@ -3308,10 +3705,18 @@ pub const App = struct {
             self.notes_len += 1;
         }
         self.notes_caret = self.notes_len;
+        self.notesCaretBlinkReset();
     }
 
     fn onKeyNotes(self: *App, sym: u32, text: []const u8) bool {
         const S = c.xkb_keysym_t;
+        // Any key press shows the caret again immediately, even if the key is
+        // a no-op at a boundary (e.g. Backspace at position 0).
+        if (!self.notes_caret_blink_on) {
+            self.full_dirty = true;
+            self.requestRedraw();
+        }
+        self.notesCaretBlinkReset();
         const doc = self.notesText();
         self.notesClampCaret();
         var changed = false;
@@ -3426,6 +3831,7 @@ pub const App = struct {
         } else if (moved) {
             self.notesClampCaret();
             self.notesEnsureCaretVisible();
+            self.notesCaretBlinkReset();
             self.full_dirty = true;
             self.requestRedraw();
         } else {
@@ -3440,6 +3846,7 @@ pub const App = struct {
         const n = @min(text.len, self.ime_buf.len);
         @memcpy(self.ime_buf[0..n], text[0..n]);
         self.ime_len = n;
+        self.notesCaretBlinkReset();
         self.full_dirty = true;
         self.requestRedraw();
     }

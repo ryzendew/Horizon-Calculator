@@ -340,7 +340,7 @@ fn drawRailIcon(cr: *c.cairo_t, m: app_mod.Mode, cx: f64, cy: f64, col: Rgb) voi
 // ── display ──────────────────────────────────────────────────────────────
 
 fn drawProgDisplay(app: *App, cr: *c.cairo_t) void {
-    const w: f64 = @floatFromInt(app.width);
+    const w: f64 = app.contentWidth();
     const rx: f64 = app_mod.rail_w;
     const dy0 = app.titleH();
     const dh = app.dispH();
@@ -392,7 +392,7 @@ fn drawProgDisplay(app: *App, cr: *c.cairo_t) void {
 }
 
 fn drawConvertDisplay(app: *App, cr: *c.cairo_t) void {
-    const w: f64 = @floatFromInt(app.width);
+    const w: f64 = app.contentWidth();
     const rx: f64 = app_mod.rail_w;
     const dy0 = app.titleH();
     const dh = app.dispH();
@@ -446,7 +446,7 @@ fn drawConvertDisplay(app: *App, cr: *c.cairo_t) void {
 }
 
 fn drawDisplay(app: *App, cr: *c.cairo_t) void {
-    const w: f64 = @floatFromInt(app.width);
+    const w: f64 = app.contentWidth();
     const dy0 = app.titleH();
     const dh = app.dispH();
     if (app.mode == .programmer) {
@@ -541,30 +541,6 @@ fn drawDisplay(app: *App, cr: *c.cairo_t) void {
 
 // ── history ──────────────────────────────────────────────────────────────
 
-fn notesLineResult(app: *App, line: []const u8, buf: []u8) ?[]const u8 {
-    const trimmed = std.mem.trim(u8, line, " \t");
-    if (trimmed.len == 0) return null;
-    var vbuf: [16]app_mod.parser.Var = undefined;
-    const views = app.calc.varViews(&vbuf);
-    if (std.mem.startsWith(u8, trimmed, "solve")) {
-        const outcome = app_mod.calc.solve.evalSolveText(trimmed[5..], app.calc.angle, app.calc.percent_apple, views, app.calc.decimal_comma) orelse return null;
-        return switch (outcome) {
-            .root => |root| app_mod.engine.Decimal.fromFloat(root).format(buf),
-            else => null,
-        };
-    }
-    var expr = trimmed;
-    if (std.mem.indexOfScalar(u8, trimmed, '=')) |eq| {
-        const lhs = std.mem.trim(u8, trimmed[0..eq], " \t");
-        const rhs = std.mem.trim(u8, trimmed[eq + 1 ..], " \t");
-        if (app_mod.calc.Calc.validVarName(lhs) and rhs.len > 0) expr = rhs;
-    }
-    return switch (app_mod.parser.evalWithVars(expr, app.calc.angle, app.calc.percent_apple, views, app.calc.decimal_comma)) {
-        .value => |v| v.format(buf),
-        .err => null,
-    };
-}
-
 fn drawEditableText(
     app: *App,
     cr: *c.cairo_t,
@@ -603,8 +579,10 @@ fn drawEditableText(
     }
     setRgb(cr, app.pal.text, alpha);
     textLeftLong(cr, suffix, cx, cy, size, bold);
-    setRgb(cr, app.pal.accent, 0.9);
-    fillRounded(cr, px - 1, cy - size * 0.55, 2.0, size * 1.12, 1.0);
+    if (app.notesCaretVisible()) {
+        setRgb(cr, app.pal.accent, 0.9);
+        fillRounded(cr, px - 1, cy - size * 0.55, 2.0, size * 1.12, 1.0);
+    }
 }
 
 fn drawNoteToolButton(app: *App, cr: *c.cairo_t, b: *const app_mod.Button, idx: usize, dx: f64) void {
@@ -641,6 +619,9 @@ fn drawNotebook(app: *App, cr: *c.cairo_t, dx: f64) void {
         .y = base.y,
         .w = base.w,
         .h = base.h,
+        .toolbar_x = base.toolbar_x + dx,
+        .toolbar_y = base.toolbar_y,
+        .toolbar_w = base.toolbar_w,
         .content_x = base.content_x + dx,
         .text_x = base.text_x + dx,
         .text_right = base.text_right + dx,
@@ -648,7 +629,14 @@ fn drawNotebook(app: *App, cr: *c.cairo_t, dx: f64) void {
         .paper_h = base.paper_h,
         .paper_bottom = base.paper_bottom,
     };
-    if (!app.clipHit(g.x - 2, g.y - 2, g.w + 4, g.h + 4)) return;
+    if (!app.clipHit(g.toolbar_x - 2, g.toolbar_y - 2, g.toolbar_w + 4, (g.y + g.h) - g.toolbar_y + 4)) return;
+
+    // Notebook toolbar chips above the page card (never over the text field).
+    var bi: usize = 0;
+    while (bi < app.button_count) : (bi += 1) {
+        const b = &app.buttons[bi];
+        if (app_mod.isNoteToolId(b.id)) drawNoteToolButton(app, cr, b, bi, dx);
+    }
 
     const paper = mixRgb(app.pal.panel, app.pal.text, 0.045);
     fillPanelBacking(app, cr, g.x, g.y, g.w, g.h, 12);
@@ -716,13 +704,6 @@ fn drawNotebook(app: *App, cr: *c.cairo_t, dx: f64) void {
     c.cairo_line_to(cr, g.x + g.w - 8, g.y + app_mod.notes_header_h - 0.5);
     c.cairo_stroke(cr);
 
-    // Notebook toolbar chips (Todo/Table/+Row/+Col/-Row).
-    var bi: usize = 0;
-    while (bi < app.button_count) : (bi += 1) {
-        const b = &app.buttons[bi];
-        if (app_mod.isNoteToolId(b.id)) drawNoteToolButton(app, cr, b, bi, dx);
-    }
-
     // Paper content area.
     c.cairo_save(cr);
     c.cairo_rectangle(cr, g.content_x, g.paper_y, g.w - app_mod.notes_binding_w, g.paper_h);
@@ -737,17 +718,21 @@ fn drawNotebook(app: *App, cr: *c.cairo_t, dx: f64) void {
     while (i < cnt) : (i += 1) {
         const sp = app_mod.calc.notes.lineBounds(text, i);
         const line = text[sp.start..sp.end];
-        const h = app_mod.noteLineHeight(line);
+        var rbuf: [48]u8 = undefined;
+        const lay = app.notesLineLayout(line, g, &rbuf);
+        const h = lay.height;
         if (y + h >= g.paper_y and y <= g.paper_bottom) {
-            const cy = y + h / 2.0;
             const focused = i == caret_line;
             if (!app_mod.calc.notes.isTableLine(line)) {
-                // Notebook ruled line under each text/todo row (aligned with
-                // variable row heights instead of a fixed background grid).
+                // Notebook ruled lines repeat under every wrapped visual row.
                 setRgb(cr, app.pal.text, 0.075);
                 c.cairo_set_line_width(cr, 1.0);
-                c.cairo_move_to(cr, g.content_x + 2, y + h - 3.0);
-                c.cairo_line_to(cr, g.x + g.w - 8, y + h - 3.0);
+                var rr: usize = 0;
+                while (rr < lay.rows) : (rr += 1) {
+                    const ry = y + @as(f64, @floatFromInt(rr + 1)) * app_mod.notes_row_h - 3.0;
+                    c.cairo_move_to(cr, g.content_x + 2, ry);
+                    c.cairo_line_to(cr, g.x + g.w - 8, ry);
+                }
                 c.cairo_stroke(cr);
             }
             if (app_mod.calc.notes.isTableLine(line)) {
@@ -759,11 +744,12 @@ fn drawNotebook(app: *App, cr: *c.cairo_t, dx: f64) void {
                         for (widths[0..ncols]) |ww| tw += ww;
                         setRgb(cr, app.pal.text, 0.26);
                         c.cairo_set_line_width(cr, 1.6);
-                        c.cairo_move_to(cr, g.text_x, cy);
-                        c.cairo_line_to(cr, @min(g.text_right, g.text_x + tw), cy);
+                        c.cairo_move_to(cr, g.text_x, y + h / 2.0);
+                        c.cairo_line_to(cr, @min(g.text_right, g.text_x + tw), y + h / 2.0);
                         c.cairo_stroke(cr);
                     }
                 } else if (app_mod.calc.notes.tableBlockAt(text, i)) |block| {
+                    const cy = y + h / 2.0;
                     var widths: [32]f64 = undefined;
                     const ncols = app.notesTableWidths(block, &widths);
                     const is_header = i == block.first;
@@ -821,7 +807,7 @@ fn drawNotebook(app: *App, cr: *c.cairo_t, dx: f64) void {
             } else if (app_mod.calc.notes.parseTodo(line)) |info| {
                 const done = info.done;
                 const cb_x = g.text_x;
-                const cb_y = y + h / 2.0 - app_mod.notes_checkbox_size / 2.0;
+                const cb_y = y + app_mod.notes_row_h / 2.0 - app_mod.notes_checkbox_size / 2.0;
                 const cs = app_mod.notes_checkbox_size;
                 setRgb(cr, if (done) mixRgb(app.pal.panel, app.pal.accent, 0.22) else mixRgb(app.pal.panel, app.pal.text, 0.05), 1.0);
                 fillRounded(cr, cb_x, cb_y, cs, cs, 4.0);
@@ -840,45 +826,59 @@ fn drawNotebook(app: *App, cr: *c.cairo_t, dx: f64) void {
                     c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_BUTT);
                 }
                 const base_x = g.text_x + app_mod.notes_todo_text_dx;
-                const content_start = sp.start + @min(info.text_start, line.len);
-                const content = text[content_start..sp.end];
-                c.cairo_save(cr);
-                c.cairo_rectangle(cr, base_x - 2, y, @max(0.0, g.text_right - base_x + 2), h);
-                c.cairo_clip(cr);
-                drawEditableText(app, cr, content, content_start, base_x, cy, 14, false, focused, caret, if (done) 0.55 else 0.95);
-                if (done and content.len > 0) {
-                    setRgb(cr, app.pal.text, 0.5);
-                    c.cairo_set_line_width(cr, 1.0);
-                    const tw = textWidthLong(cr, content);
-                    c.cairo_move_to(cr, base_x, cy + 0.5);
-                    c.cairo_line_to(cr, base_x + tw, cy + 0.5);
-                    c.cairo_stroke(cr);
-                }
-                c.cairo_restore(cr);
-            } else {
-                var rbuf: [48]u8 = undefined;
-                const res_opt = if (std.mem.trim(u8, line, " \t").len > 0) notesLineResult(app, line, &rbuf) else null;
-                var res_size: f64 = 12.0;
-                var res_w: f64 = 0;
-                if (res_opt) |res| {
-                    setFont(cr, res_size, false);
-                    res_w = textWidth(cr, res);
-                    const max_res = @max(40.0, (g.text_right - g.text_x) * 0.48);
-                    if (res_w > max_res and res_w > 0) {
-                        res_size = @max(8.0, res_size * max_res / res_w);
-                        setFont(cr, res_size, false);
-                        res_w = textWidth(cr, res);
+                const content_off = @min(info.text_start, line.len);
+                const content = line[content_off..];
+                const content_start = sp.start + content_off;
+                var seg_start: usize = 0;
+                var row: usize = 0;
+                while (true) {
+                    const seg = app_mod.notesWrapNext(content, seg_start, lay.wrap_w, 14, false);
+                    const row_y = y + @as(f64, @floatFromInt(row)) * app_mod.notes_row_h;
+                    const cyr = row_y + app_mod.notes_row_h / 2.0;
+                    const abs_seg = content_start + seg.start;
+                    const seg_focused = focused and caret >= abs_seg and
+                        (if (seg.last) caret <= content_start + seg.end else caret < content_start + seg.end);
+                    c.cairo_save(cr);
+                    c.cairo_rectangle(cr, base_x - 2, row_y, @max(0.0, g.text_right - base_x + 2), app_mod.notes_row_h);
+                    c.cairo_clip(cr);
+                    drawEditableText(app, cr, content[seg.start..seg.end], abs_seg, base_x, cyr, 14, false, seg_focused, caret, if (done) 0.55 else 0.95);
+                    if (done and seg.end > seg.start) {
+                        setRgb(cr, app.pal.text, 0.5);
+                        c.cairo_set_line_width(cr, 1.0);
+                        const tw = textWidthLong(cr, content[seg.start..seg.end]);
+                        c.cairo_move_to(cr, base_x, cyr + 0.5);
+                        c.cairo_line_to(cr, base_x + tw, cyr + 0.5);
+                        c.cairo_stroke(cr);
                     }
+                    c.cairo_restore(cr);
+                    if (seg.last) break;
+                    seg_start = seg.end;
+                    row += 1;
                 }
-                const clip_right = if (res_opt != null) @max(g.text_x + 10.0, g.text_right - res_w - 8.0) else g.text_right;
-                c.cairo_save(cr);
-                c.cairo_rectangle(cr, g.text_x - 2, y, @max(0.0, clip_right - g.text_x + 2), h);
-                c.cairo_clip(cr);
-                drawEditableText(app, cr, line, sp.start, g.text_x, cy, 14, false, focused, caret, 0.95);
-                c.cairo_restore(cr);
+            } else {
+                const res_opt: ?[]const u8 = if (lay.has_result) rbuf[0..lay.res_len] else null;
+                var seg_start: usize = 0;
+                var row: usize = 0;
+                const wrap_clip_right = @min(g.text_right, lay.x0 + lay.wrap_w + 4.0);
+                while (true) {
+                    const seg = app_mod.notesWrapNext(line, seg_start, lay.wrap_w, 14, false);
+                    const row_y = y + @as(f64, @floatFromInt(row)) * app_mod.notes_row_h;
+                    const cyr = row_y + app_mod.notes_row_h / 2.0;
+                    const abs_seg = sp.start + seg.start;
+                    const seg_focused = focused and caret >= abs_seg and
+                        (if (seg.last) caret <= sp.start + seg.end else caret < sp.start + seg.end);
+                    c.cairo_save(cr);
+                    c.cairo_rectangle(cr, lay.x0 - 2, row_y, @max(0.0, wrap_clip_right - lay.x0 + 2), app_mod.notes_row_h);
+                    c.cairo_clip(cr);
+                    drawEditableText(app, cr, line[seg.start..seg.end], abs_seg, lay.x0, cyr, 14, false, seg_focused, caret, 0.95);
+                    c.cairo_restore(cr);
+                    if (seg.last) break;
+                    seg_start = seg.end;
+                    row += 1;
+                }
                 if (res_opt) |res| {
                     setRgb(cr, app.pal.text, 0.66);
-                    textRight(cr, res, g.text_right, cy, res_size, false);
+                    textRight(cr, res, g.text_right, y + app_mod.notes_row_h / 2.0, lay.res_size, false);
                 }
             }
         }
@@ -951,7 +951,7 @@ fn drawVariablesPanel(app: *App, cr: *c.cairo_t) void {
 const weekday_names = [_][]const u8{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
 
 fn drawDateDisplay(app: *App, cr: *c.cairo_t) void {
-    const w: f64 = @floatFromInt(app.width);
+    const w: f64 = app.contentWidth();
     const rx: f64 = app_mod.rail_w;
     const dy0 = app.titleH();
     const dh = app.dispH();
@@ -1068,7 +1068,7 @@ fn drawDateFields(app: *App, cr: *c.cairo_t) void {
 }
 
 fn drawTimeDisplay(app: *App, cr: *c.cairo_t) void {
-    const w: f64 = @floatFromInt(app.width);
+    const w: f64 = app.contentWidth();
     const rx: f64 = app_mod.rail_w;
     const dy0 = app.titleH();
     const dh = app.dispH();
@@ -1222,7 +1222,7 @@ fn drawZoneFields(app: *App, cr: *c.cairo_t) void {
 }
 
 fn drawTimePanel(app: *App, cr: *c.cairo_t) void {
-    const w: f64 = @floatFromInt(app.width);
+    const w: f64 = app.contentWidth();
     const rx: f64 = app_mod.rail_w;
     const anchor = if (app.time_zone)
         (finButtonRect(app, .time_zone_from) orelse return)
@@ -1376,7 +1376,7 @@ fn drawFinFields(app: *App, cr: *c.cairo_t) void {
 }
 
 fn drawFinDisplay(app: *App, cr: *c.cairo_t) void {
-    const w: f64 = @floatFromInt(app.width);
+    const w: f64 = app.contentWidth();
     const rx: f64 = app_mod.rail_w;
     const dy0 = app.titleH();
     const dh = app.dispH();
@@ -1411,7 +1411,7 @@ fn drawFinDisplay(app: *App, cr: *c.cairo_t) void {
 }
 
 fn drawFinPanel(app: *App, cr: *c.cairo_t) void {
-    const w: f64 = @floatFromInt(app.width);
+    const w: f64 = app.contentWidth();
     const rx: f64 = app_mod.rail_w;
     const amort0 = finButtonRect(app, .{ .fin_amort = 0 }) orelse return;
     // NPV/IRR line sits below all input rows (after amortization fields).
@@ -1507,7 +1507,7 @@ fn statsParseF(s: []const u8) ?f64 {
 }
 
 fn drawStatsDisplay(app: *App, cr: *c.cairo_t) void {
-    const w: f64 = @floatFromInt(app.width);
+    const w: f64 = app.contentWidth();
     const rx: f64 = app_mod.rail_w;
     const dy0 = app.titleH();
     const dh = app.dispH();
@@ -1615,7 +1615,7 @@ fn drawStatsFields(app: *App, cr: *c.cairo_t) void {
 }
 
 fn drawStatsPanel(app: *App, cr: *c.cairo_t) void {
-    const w: f64 = @floatFromInt(app.width);
+    const w: f64 = app.contentWidth();
     const rx: f64 = app_mod.rail_w;
     const last_row = finButtonRect(app, .{ .stats_field = 9 }) orelse return;
     var y = last_row.y + last_row.h + 24;

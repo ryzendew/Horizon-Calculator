@@ -48,8 +48,11 @@ The mode rail on the left switches between nine views:
   variable assignments (`rent = 1450`), or solver commands (`solve x^2-2, 1`).
   Toolbar chips insert checkable todo items (`- [ ] task`, click the box to
   tick it off) and pipe tables (`| a | b |`, with `+Row`, `+Col` and `-Row`
-  editing). Notes can also be opened from the Notes button in the header as a
-  slide-over notebook; in Basic mode the window widens to make room for it.
+  editing). Long lines word-wrap inside the page, and math results stay in a
+  dedicated right-hand column so they never overlap the text. Notes can also
+  be opened from the Notes button in the header as a notebook drawer; the
+  window widens outward beside the current mode to make room for it instead
+  of covering the calculator.
 - **Date**: date difference, age, weekday, day of year and date shifts, plus
   duration arithmetic.
 - **Fin**: TVM registers, amortization schedules, NPV and IRR.

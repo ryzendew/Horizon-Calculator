@@ -102,6 +102,12 @@ pub const Wayland = struct {
     pointer: ?*c.wl_pointer = null,
     keyboard: ?*c.wl_keyboard = null,
     pointer_serial: u32 = 0,
+    keyboard_focused: bool = false,
+    /// wl_keyboard.repeat_info (rate keys/sec, delay ms). Rate 0 disables
+    /// repeat per the Wayland protocol; these are only defaults until the
+    /// compositor sends repeat_info.
+    repeat_rate: i32 = 25,
+    repeat_delay_ms: i32 = 600,
     cursor_theme: ?*c.wl_cursor_theme = null,
     cursor_surface: ?*c.wl_surface = null,
     cursor_name: []const u8 = "",
@@ -328,6 +334,35 @@ pub const Wayland = struct {
     }
 
     pub const Mods = struct { ctrl: bool = false, alt: bool = false, shift: bool = false, super: bool = false };
+
+    pub fn keyboardFocused(self: *const Wayland) bool {
+        return self.keyboard_focused;
+    }
+
+    pub fn repeatRate(self: *const Wayland) i32 {
+        return self.repeat_rate;
+    }
+
+    pub fn repeatDelay(self: *const Wayland) i32 {
+        return self.repeat_delay_ms;
+    }
+
+    pub const KeyInfo = struct { sym: u32, len: usize };
+
+    /// Translate a raw Wayland keycode through the current xkb state. Used
+    /// both for initial key events and for client-side key repeat, so a
+    /// modifier change while a key is held produces the right symbol.
+    pub fn translateKey(self: *const Wayland, key: u32, utf8: *[64]u8) KeyInfo {
+        var sym: c.xkb_keysym_t = c.XKB_KEY_NoSymbol;
+        var len: usize = 0;
+        if (self.xkb_state) |st| {
+            const kc: c.xkb_keycode_t = key + 8;
+            sym = c.xkb_state_key_get_one_sym(st, kc);
+            const n = c.xkb_state_key_get_utf8(st, kc, utf8, utf8.len);
+            if (n > 0) len = @min(@as(usize, @intCast(n)), utf8.len);
+        }
+        return .{ .sym = @intCast(sym), .len = len };
+    }
 
     pub fn mods(self: *Wayland) Mods {
         const st = self.xkb_state orelse return .{};
@@ -1217,6 +1252,7 @@ fn kbEnter(data: ?*anyopaque, kbd: ?*c.wl_keyboard, serial: u32, surf: ?*c.wl_su
     _ = surf;
     _ = keys;
     const self: *Wayland = @ptrCast(@alignCast(data.?));
+    self.keyboard_focused = true;
     self.textInputEnable();
 }
 
@@ -1225,6 +1261,7 @@ fn kbLeave(data: ?*anyopaque, kbd: ?*c.wl_keyboard, serial: u32, surf: ?*c.wl_su
     _ = serial;
     _ = surf;
     const self: *Wayland = @ptrCast(@alignCast(data.?));
+    self.keyboard_focused = false;
     self.textInputDisable();
 }
 
@@ -1235,16 +1272,9 @@ fn kbKey(data: ?*anyopaque, kbd: ?*c.wl_keyboard, serial: u32, time: u32, key: u
     const cb = self.cb orelse return;
     const pressed = state == c.WL_KEYBOARD_KEY_STATE_PRESSED;
     if (pressed) self.pointer_serial = serial;
-    var sym: c.xkb_keysym_t = c.XKB_KEY_NoSymbol;
     var utf8: [64]u8 = undefined;
-    var len: usize = 0;
-    if (self.xkb_state) |st| {
-        const kc: c.xkb_keycode_t = key + 8;
-        sym = c.xkb_state_key_get_one_sym(st, kc);
-        const n = c.xkb_state_key_get_utf8(st, kc, &utf8, utf8.len);
-        if (n > 0) len = @intCast(n);
-    }
-    cb.key(cb.ctx, key, pressed, @intCast(sym), utf8[0..len]);
+    const info = self.translateKey(key, &utf8);
+    cb.key(cb.ctx, key, pressed, info.sym, utf8[0..info.len]);
 }
 
 fn kbModifiers(data: ?*anyopaque, kbd: ?*c.wl_keyboard, serial: u32, dep: u32, lat: u32, lock: u32, group: u32) callconv(.c) void {
@@ -1255,10 +1285,10 @@ fn kbModifiers(data: ?*anyopaque, kbd: ?*c.wl_keyboard, serial: u32, dep: u32, l
 }
 
 fn kbRepeat(data: ?*anyopaque, kbd: ?*c.wl_keyboard, rate: i32, delay: i32) callconv(.c) void {
-    _ = data;
     _ = kbd;
-    _ = rate;
-    _ = delay;
+    const self: *Wayland = @ptrCast(@alignCast(data.?));
+    self.repeat_rate = @max(0, @min(rate, 1000));
+    self.repeat_delay_ms = @max(0, @min(delay, 10_000));
 }
 
 const keyboard_listener = c.wl_keyboard_listener{
