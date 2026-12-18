@@ -191,22 +191,24 @@ pub const Decimal = struct {
 
     pub fn mul(a: Decimal, b: Decimal) Decimal {
         if (a.sig == 0 or b.sig == 0) return zero;
-        var da: [128]u8 = @splat(0);
-        var db: [128]u8 = @splat(0);
+        var da: [40]u8 = undefined;
+        var db: [40]u8 = undefined;
         const na = digitsLE(a.sig, &da);
         const nb = digitsLE(b.sig, &db);
-        var out: [128]u32 = @splat(0);
+        const n = na + nb;
+        var out: [max_frame_digits]u32 = undefined;
+        @memset(out[0 .. n + 2], 0);
         for (da[0..na], 0..) |x, i| {
             if (x == 0) continue;
             for (db[0..nb], 0..) |y, j| {
                 out[i + j] += @as(u32, x) * @as(u32, y);
             }
         }
-        for (0..out.len - 1) |i| {
+        for (0..n) |i| {
             out[i + 1] += out[i] / 10;
             out[i] %= 10;
         }
-        return fromDigitsLE(&out, a.exp + b.exp, a.neg != b.neg);
+        return fromDigitsLE(out[0 .. n + 2], a.exp + b.exp, a.neg != b.neg);
     }
 
     pub fn mulInt(a: Decimal, m: u64) Decimal {
@@ -260,9 +262,9 @@ pub const Decimal = struct {
             sig_digits += 1;
         }
         const neg = a.neg != b.neg;
-        if (rem == 0) return normalize(q, qexp, neg);
-        // Round 36 significant digits down to 34, half-even; a nonzero
-        // remainder past the dropped digits makes an exact tie round up.
+        // Round down to 34 significant digits, half-even. An exact quotient
+        // longer than 34 digits still needs rounding; a nonzero remainder
+        // past the dropped digits makes an exact tie round up.
         if (sig_digits > 34) {
             const drop: usize = sig_digits - 34;
             const divisor = pow10u(drop);
@@ -365,12 +367,28 @@ pub const Decimal = struct {
             digits[k] = @intCast('0' + tmp_sig % 10);
             tmp_sig /= 10;
         }
-        const dec_exp: i32 = @as(i32, @intCast(nd)) - 1 + d.exp;
-        const effective: Notation = switch (opts.notation) {
+        const dec_exp: i64 = @as(i64, @intCast(nd)) - 1 + @as(i64, d.exp);
+        var effective: Notation = switch (opts.notation) {
             .auto => if (dec_exp < -7 or dec_exp > 15) .scientific else .fixed,
             else => opts.notation,
         };
         var plain: [128]u8 = undefined;
+        if (effective == .fixed) {
+            // An explicit fixed-notation request for an astronomically large
+            // or tiny magnitude can exceed the local buffer; fall back to
+            // scientific rather than overflow or return a truncated number.
+            const sign_len: i64 = if (d.neg) 1 else 0;
+            const fixed_len: i64 = if (d.exp >= 0)
+                sign_len + @as(i64, @intCast(nd)) + @as(i64, d.exp)
+            else blk: {
+                const point_pos: i64 = @as(i64, @intCast(nd)) + @as(i64, d.exp);
+                break :blk if (point_pos > 0)
+                    sign_len + @as(i64, @intCast(nd)) + 1
+                else
+                    sign_len + 2 - @as(i64, d.exp);
+            };
+            if (fixed_len > plain.len) effective = .scientific;
+        }
         var pn: usize = 0;
         if (d.neg) {
             plain[pn] = '-';
@@ -378,20 +396,20 @@ pub const Decimal = struct {
         }
         switch (effective) {
             .scientific, .engineering => {
-                const exp3: i32 = if (effective == .engineering) @divFloor(dec_exp, 3) * 3 else dec_exp;
-                const point_digits: usize = @intCast(dec_exp - exp3 + 1);
-                plain[pn] = digits[0];
-                pn += 1;
-                if (nd > 1 or point_digits > 1) {
+                const exp3: i64 = if (effective == .engineering) @divFloor(dec_exp, 3) * 3 else dec_exp;
+                // Engineering keeps 1–3 digits before the decimal point.
+                const int_digits: usize = if (effective == .engineering) @intCast(dec_exp - exp3 + 1) else 1;
+                var di: usize = 0;
+                while (di < int_digits) : (di += 1) {
+                    plain[pn] = if (di < nd) digits[di] else '0';
+                    pn += 1;
+                }
+                if (nd > int_digits) {
                     plain[pn] = '.';
                     pn += 1;
-                    var i: usize = 1;
+                    var i: usize = int_digits;
                     while (i < nd) : (i += 1) {
                         plain[pn] = digits[i];
-                        pn += 1;
-                    }
-                    while (i < point_digits) : (i += 1) {
-                        plain[pn] = '0';
                         pn += 1;
                     }
                 }
@@ -401,8 +419,8 @@ pub const Decimal = struct {
                     plain[pn] = '-';
                     pn += 1;
                 }
-                var e: u32 = @intCast(@abs(@as(i64, exp3)));
-                var etmp: [8]u8 = undefined;
+                var e: u64 = @intCast(@abs(exp3));
+                var etmp: [16]u8 = undefined;
                 var en: usize = 0;
                 while (true) {
                     etmp[en] = @intCast('0' + e % 10);
@@ -420,13 +438,11 @@ pub const Decimal = struct {
                 if (d.exp >= 0) {
                     @memcpy(plain[pn .. pn + nd], digits[0..nd]);
                     pn += nd;
-                    var z: i32 = 0;
-                    while (z < d.exp) : (z += 1) {
-                        plain[pn] = '0';
-                        pn += 1;
-                    }
+                    const zcount: usize = @intCast(d.exp);
+                    @memset(plain[pn .. pn + zcount], '0');
+                    pn += zcount;
                 } else {
-                    const point_pos: i32 = @as(i32, @intCast(nd)) + d.exp;
+                    const point_pos: i64 = @as(i64, @intCast(nd)) + d.exp;
                     if (point_pos > 0) {
                         const ip: usize = @intCast(point_pos);
                         @memcpy(plain[pn .. pn + ip], digits[0..ip]);
@@ -440,11 +456,9 @@ pub const Decimal = struct {
                         pn += 1;
                         plain[pn] = '.';
                         pn += 1;
-                        var z: i32 = 0;
-                        while (z < -point_pos) : (z += 1) {
-                            plain[pn] = '0';
-                            pn += 1;
-                        }
+                        const zcount: usize = @intCast(-point_pos);
+                        @memset(plain[pn .. pn + zcount], '0');
+                        pn += zcount;
                         @memcpy(plain[pn .. pn + nd], digits[0..nd]);
                         pn += nd;
                     }
@@ -507,20 +521,29 @@ fn bufPrintZ(buf: []u8, s: []const u8) []const u8 {
 
 fn digitCount(sig: u128) usize {
     if (sig == 0) return 1;
-    var n: usize = 0;
+    var n: usize = 1;
     var s = sig;
-    while (s > 0) {
-        n += 1;
+    while (s >= 10_000) {
+        s /= 10_000;
+        n += 4;
+    }
+    while (s >= 10) {
         s /= 10;
+        n += 1;
     }
     return n;
 }
 
+const pow10_table: [39]u128 = blk: {
+    var t: [39]u128 = undefined;
+    t[0] = 1;
+    for (1..t.len) |i| t[i] = t[i - 1] * 10;
+    break :blk t;
+};
+
 fn pow10u(n: usize) u128 {
-    var r: u128 = 1;
-    var i: usize = 0;
-    while (i < n) : (i += 1) r *= 10;
-    return r;
+    std.debug.assert(n < pow10_table.len);
+    return pow10_table[n];
 }
 
 fn normalize(sig_in: u128, exp_in: i32, neg: bool) Decimal {
@@ -534,7 +557,7 @@ fn normalize(sig_in: u128, exp_in: i32, neg: bool) Decimal {
     return .{ .neg = neg, .sig = sig, .exp = exp };
 }
 
-fn digitsLE(sig: u128, out: *[128]u8) usize {
+fn digitsLE(sig: u128, out: *[40]u8) usize {
     if (sig == 0) {
         out[0] = 0;
         return 1;
@@ -549,10 +572,10 @@ fn digitsLE(sig: u128, out: *[128]u8) usize {
     return n;
 }
 
-/// Build a rounded Decimal from little-endian result digits (base exp).
-fn fromDigitsLE(digits_in: []const u32, base_exp: i32, neg: bool) Decimal {
-    var arr: [128]u32 = @splat(0);
-    @memcpy(arr[0..digits_in.len], digits_in);
+/// Build a rounded Decimal from mutable little-endian result digits (base
+/// exp). `arr` must have one spare cell above the highest possible nonzero
+/// digit so a rounding carry can be stored. Trims trailing zeros in place.
+fn fromDigitsLE(arr: []u32, base_exp: i32, neg: bool) Decimal {
     var top: usize = arr.len;
     while (top > 0 and arr[top - 1] == 0) top -= 1;
     if (top == 0) return .{};
@@ -574,7 +597,7 @@ fn fromDigitsLE(digits_in: []const u32, base_exp: i32, neg: bool) Decimal {
             var i = lo;
             while (true) {
                 if (i >= top) {
-                    if (i >= arr.len) break;
+                    std.debug.assert(i < arr.len);
                     arr[i] = 1;
                     top = i + 1;
                     break;
@@ -595,55 +618,86 @@ fn fromDigitsLE(digits_in: []const u32, base_exp: i32, neg: bool) Decimal {
     return normalize(sig, exp, neg);
 }
 
+/// True when the smaller operand's leading digit is too far below the
+/// larger's to affect a 34-digit rounded result (not even rounding).
+fn dominatedMagnitude(a: Decimal, b: Decimal) bool {
+    const ta = a.exp + @as(i32, @intCast(digitCount(a.sig))) - 1;
+    const tb = b.exp + @as(i32, @intCast(digitCount(b.sig))) - 1;
+    return @max(ta, tb) - @min(ta, tb) > 34;
+}
+
+const max_frame_digits: usize = 72;
+
 fn addMag(a: Decimal, b: Decimal) Decimal {
-    const base = @min(a.exp, b.exp);
-    if (@max(a.exp, b.exp) - base > 60) {
-        // Absurd exponent gap: the larger magnitude dominates entirely.
+    if (dominatedMagnitude(a, b)) {
+        // Far smaller magnitude cannot change the 34-digit result.
         return if (Decimal.cmpMag(a, b) == .gt) normalize(a.sig, a.exp, false) else normalize(b.sig, b.exp, false);
     }
-    var da: [128]u8 = @splat(0);
-    var db: [128]u8 = @splat(0);
-    const na = digitsLE(a.sig, &da);
-    const nb = digitsLE(b.sig, &db);
-    // Shift into a shared little-endian frame based at `base`.
-    var out: [128]u32 = @splat(0);
+    const base = @min(a.exp, b.exp);
     const oa: usize = @intCast(a.exp - base);
     const ob: usize = @intCast(b.exp - base);
-    for (da[0..na], 0..) |d, i| out[i + oa] += d;
-    for (db[0..nb], 0..) |d, i| out[i + ob] += d;
-    for (0..out.len - 1) |i| {
-        out[i + 1] += out[i] / 10;
-        out[i] %= 10;
+    const na = digitCount(a.sig);
+    const nb = digitCount(b.sig);
+    const n = @max(oa + na, ob + nb);
+    var out: [max_frame_digits]u32 = @splat(0);
+    // Shift into a shared little-endian frame based at `base`.
+    var sa = a.sig;
+    var i: usize = 0;
+    while (sa > 0) : (i += 1) {
+        out[oa + i] = @intCast(sa % 10);
+        sa /= 10;
     }
-    return fromDigitsLE(&out, base, false);
+    var sb = b.sig;
+    var j: usize = 0;
+    while (sb > 0) : (j += 1) {
+        out[ob + j] += @intCast(sb % 10);
+        sb /= 10;
+    }
+    var k: usize = 0;
+    while (k < n) : (k += 1) {
+        const v = out[k];
+        out[k + 1] += v / 10;
+        out[k] = v % 10;
+    }
+    return fromDigitsLE(out[0 .. n + 2], base, false);
 }
 
 fn subMag(a: Decimal, b: Decimal) Decimal {
     // |a| >= |b| guaranteed by caller.
+    if (dominatedMagnitude(a, b)) return normalize(a.sig, a.exp, false);
     const base = @min(a.exp, b.exp);
-    if (@max(a.exp, b.exp) - base > 60) return normalize(a.sig, a.exp, false);
-    var da: [128]u8 = @splat(0);
-    var db: [128]u8 = @splat(0);
-    const na = digitsLE(a.sig, &da);
-    const nb = digitsLE(b.sig, &db);
-    var out: [128]i32 = @splat(0);
     const oa: usize = @intCast(a.exp - base);
     const ob: usize = @intCast(b.exp - base);
-    for (da[0..na], 0..) |d, i| out[i + oa] += d;
-    for (db[0..nb], 0..) |d, i| out[i + ob] -= d;
-    var borrow: i32 = 0;
-    for (&out) |*cell| {
-        cell.* -= borrow;
-        if (cell.* < 0) {
-            cell.* += 10;
-            borrow = 1;
-        } else {
+    const na = digitCount(a.sig);
+    const nb = digitCount(b.sig);
+    const n = @max(oa + na, ob + nb);
+    var out: [max_frame_digits]u32 = @splat(0);
+    var sa = a.sig;
+    var i: usize = 0;
+    while (sa > 0) : (i += 1) {
+        out[oa + i] = @intCast(sa % 10);
+        sa /= 10;
+    }
+    var sb = b.sig;
+    var j: usize = 0;
+    var borrow: u32 = 0;
+    while (sb > 0 or borrow != 0) : (j += 1) {
+        const d: u32 = if (sb > 0) blk: {
+            const dg: u32 = @intCast(sb % 10);
+            sb /= 10;
+            break :blk dg;
+        } else 0;
+        const pos = ob + j;
+        const sub = d + borrow;
+        if (out[pos] >= sub) {
+            out[pos] -= sub;
             borrow = 0;
+        } else {
+            out[pos] = out[pos] + 10 - sub;
+            borrow = 1;
         }
     }
-    var out32: [128]u32 = @splat(0);
-    for (out, 0..) |d, i| out32[i] = @intCast(d);
-    return fromDigitsLE(&out32, base, false);
+    return fromDigitsLE(out[0 .. n + 2], base, false);
 }
 
 test "decimal: exact small arithmetic" {
@@ -659,6 +713,26 @@ test "decimal: exact small arithmetic" {
     try t.expectEqualStrings("0.3333333333333333333333333333333333", Decimal.parse("1").?.div(Decimal.parse("3").?).format(&buf));
 }
 
+test "decimal: rounding, carries and tiny tails" {
+    const t = std.testing;
+    const D = Decimal.parse;
+    const eq = std.math.Order.eq;
+    var buf: [128]u8 = undefined;
+    // Exact quotient longer than 34 digits still gets rounded (half-even).
+    try t.expectEqual(eq, D("704649940864667856.267960436854225").?.div(D("-4e-30").?).cmp(D("-1.761624852161669640669901092135562e47").?));
+    // A small addend within the rounding window must not be dropped.
+    try t.expectEqualStrings("5000.000000000000000000000000000007", D("5e3").?.add(D("7.4595841539844543597749327372e-30").?).format(&buf));
+    try t.expectEqualStrings("4999.999999999999999999999999999993", D("5e3").?.sub(D("7.4595841539844543597749327372e-30").?).format(&buf));
+    // Addition carry can add a 35th digit before rounding.
+    try t.expectEqualStrings("1832.884604837327413053483581701855", D("847.8846048373274130534835817018552").?.sub(D("-985").?).format(&buf));
+    try t.expectEqual(eq, D("9999999999999999999999999999999999").?.add(D("1").?).cmp(D("1e34").?));
+    // Values far beyond the rounding window leave the dominant operand.
+    try t.expectEqual(eq, D("1e30").?.add(D("-1e-300").?).cmp(D("1e30").?));
+    try t.expectEqual(eq, D("1e30").?.sub(D("1e-300").?).cmp(D("1e30").?));
+    // Multiplication carry and 34x34-digit rounding.
+    try t.expectEqual(eq, D("9999999999999999999999999999999999").?.mul(D("9999999999999999999999999999999999").?).cmp(D("9.999999999999999999999999999999998e67").?));
+}
+
 test "decimal: parse, format, exponents" {
     const t = std.testing;
     var buf: [64]u8 = undefined;
@@ -667,6 +741,159 @@ test "decimal: parse, format, exponents" {
     try t.expectEqualStrings("0.0000001", Decimal.parse("1e-7").?.format(&buf));
     try t.expectEqualStrings("1.5e16", Decimal.parse("1.5e16").?.format(&buf));
     try t.expectEqual(Decimal.fromFloat(0.5), Decimal.parse("0.5").?);
+    // Invalid inputs are rejected rather than coerced.
+    try t.expect(Decimal.parse("") == null);
+    try t.expect(Decimal.parse(".") == null);
+    try t.expect(Decimal.parse("1e") == null);
+    try t.expect(Decimal.parse("1e+") == null);
+    try t.expect(Decimal.parse("1.2.3") == null);
+    try t.expect(Decimal.parse("12a") == null);
+    try t.expect(Decimal.parse(" 1") == null);
+    // Scientific formatting from parsed extremes.
+    try t.expectEqualStrings("1e100000", Decimal.parse("1e100000").?.format(&buf));
+    try t.expectEqualStrings("1e-100000", Decimal.parse("1e-100000").?.format(&buf));
+    // Rounding on parse (35th digit, half-even).
+    try t.expectEqual(Decimal.parse("1.2345678901234567890123456789012345").?, Decimal.parse("1.234567890123456789012345678901234").?);
+    try t.expectEqualStrings("1.234567890123456789012345678901235", Decimal.parse("1.2345678901234567890123456789012350").?.format(&buf));
+    try t.expectEqualStrings("1.234567890123456789012345678901235", Decimal.parse("1.2345678901234567890123456789012351").?.format(&buf));
+    // A 35-digit integer whose rounding carries into a new decade.
+    try t.expectEqualStrings("1e35", Decimal.parse("99999999999999999999999999999999995").?.format(&buf));
+}
+
+test "decimal: formatting options and bounds" {
+    const t = std.testing;
+    const D = Decimal.parse;
+    var buf: [128]u8 = undefined;
+    try t.expectEqualStrings("1,234,567.89", D("1234567.891").?.formatOpts(&buf, .{ .decimals = 2, .grouping = true }));
+    try t.expectEqualStrings("1.234.567,89", D("1234567.891").?.formatOpts(&buf, .{ .decimals = 2, .grouping = true, .dec_sep = ',', .grp_sep = '.' }));
+    try t.expectEqualStrings("1.235", D("1.2345").?.formatOpts(&buf, .{ .decimals = 3 }));
+    try t.expectEqualStrings("1.234", D("1.2344").?.formatOpts(&buf, .{ .decimals = 3 }));
+    try t.expectEqualStrings("0.00", D("-0.0001").?.formatOpts(&buf, .{ .decimals = 2 }));
+    try t.expectEqualStrings("7.00", D("7").?.formatOpts(&buf, .{ .decimals = 2 }));
+    try t.expectEqualStrings("1.5", D("1.5000").?.formatOpts(&buf, .{}));
+    try t.expectEqualStrings("1.2345e6", D("1234500").?.formatOpts(&buf, .{ .notation = .scientific }));
+    try t.expectEqualStrings("12.345e6", D("12345000").?.formatOpts(&buf, .{ .notation = .engineering }));
+    try t.expectEqualStrings("10e3", D("10000").?.formatOpts(&buf, .{ .notation = .engineering }));
+    try t.expectEqualStrings("100e3", D("100000").?.formatOpts(&buf, .{ .notation = .engineering }));
+    try t.expectEqualStrings("1.2345e-7", D("0.00000012345").?.formatOpts(&buf, .{ .notation = .scientific }));
+    try t.expectEqualStrings("123.45e-9", D("0.00000012345").?.formatOpts(&buf, .{ .notation = .engineering }));
+    // Explicit fixed notation on extreme exponents must not overflow the
+    // internal buffer; it falls back to scientific.
+    const huge = D("1e100000").?;
+    const hs = huge.formatOpts(&buf, .{ .notation = .fixed });
+    try t.expectEqualStrings("1e100000", hs);
+    const tiny = D("1e-100000").?;
+    const ts = tiny.formatOpts(&buf, .{ .notation = .fixed });
+    try t.expectEqualStrings("1e-100000", ts);
+    // Fixed fits up to the internal limit.
+    const big = D("1e100").?;
+    const bs = big.formatOpts(&buf, .{ .notation = .fixed });
+    try t.expectEqual(@as(usize, 101), bs.len);
+    try t.expect(bs[0] == '1' and bs[100] == '0' and bs[1] == '0');
+    // Caller buffer truncation is bounded.
+    var small: [4]u8 = undefined;
+    try t.expectEqualStrings("123.", D("1234").?.formatOpts(&small, .{}));
+}
+
+fn decimalFromScaled(v: i128, scale: u32) Decimal {
+    if (v == 0) return Decimal.zero;
+    const neg = v < 0;
+    const mag: u128 = @intCast(if (neg) -v else v);
+    return normalize(mag, -@as(i32, @intCast(scale)), neg);
+}
+
+test "decimal: randomized exact arithmetic and division invariants" {
+    const t = std.testing;
+    const eq = std.math.Order.eq;
+    var prng = std.Random.DefaultPrng.init(0x5eed_cafe);
+    const rng = prng.random();
+    const span: i64 = 1_000_000_000_000_000; // 16 digits max
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        const ia = rng.intRangeAtMost(i64, -span, span);
+        const ib = rng.intRangeAtMost(i64, -span, span);
+        const a = decimalFromScaled(ia, 2);
+        const b = decimalFromScaled(ib, 2);
+        try t.expectEqual(eq, a.add(b).cmp(decimalFromScaled(ia + ib, 2)));
+        try t.expectEqual(eq, a.sub(b).cmp(decimalFromScaled(ia - ib, 2)));
+        try t.expectEqual(eq, a.mul(b).cmp(decimalFromScaled(@as(i128, ia) * @as(i128, ib), 4)));
+    }
+
+    // Division: exact integer quotients, f64 agreement, and a 34-digit
+    // relative-error bound verified against exact Decimal products.
+    const limit = Decimal.parse("1e-32").?;
+    i = 0;
+    while (i < 1000) : (i += 1) {
+        const k = rng.intRangeAtMost(i64, -1_000_000, 1_000_000);
+        const d = rng.intRangeAtMost(i64, 1, 100_000) * (if (rng.intRangeLessThan(u2, 0, 2) == 0) @as(i64, 1) else -1);
+        const n = k * d;
+        const a = Decimal.fromInt(n);
+        const b = Decimal.fromInt(d);
+        const q = a.div(b);
+        if (k == 0) {
+            try t.expect(q.isZero());
+        } else {
+            try t.expectEqual(eq, q.cmp(Decimal.fromInt(k)));
+        }
+    }
+    i = 0;
+    while (i < 600) : (i += 1) {
+        const sig_a: u128 = rng.intRangeAtMost(u128, 1, 9_999_999_999_999_999_999_999_999_999_999_999) + 1;
+        const sig_b: u128 = rng.intRangeAtMost(u128, 1, 9_999_999_999_999_999_999_999_999_999_999_999) + 1;
+        const a = normalize(sig_a, rng.intRangeAtMost(i32, -25, 25), rng.intRangeLessThan(u2, 0, 2) == 1);
+        const b = normalize(sig_b, rng.intRangeAtMost(i32, -25, 25), rng.intRangeLessThan(u2, 0, 2) == 1);
+        const q = a.div(b);
+        try t.expect(q.sig != 0);
+        try t.expect(digitCount(q.sig) <= 34);
+        try t.expect(q.sig % 10 != 0);
+        const af = a.toFloat();
+        const bf = b.toFloat();
+        const qf = q.toFloat();
+        const want = af / bf;
+        try t.expect(@abs(qf - want) <= @abs(want) * 1e-14);
+        const residual = q.mul(b).sub(a);
+        const bound = a.mul(limit);
+        const abs_residual = if (residual.neg) residual.negated() else residual;
+        try t.expect(abs_residual.cmp(bound) != .gt);
+    }
+}
+
+test "decimal: formatting round-trips and pow/factorial bounds" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(0x1234_5678);
+    const rng = prng.random();
+    var buf: [128]u8 = undefined;
+    var i: usize = 0;
+    while (i < 1000) : (i += 1) {
+        const sig: u128 = rng.intRangeAtMost(u128, 1, 9_999_999_999_999_999_999_999_999_999_999_999) + 1;
+        const exp = rng.intRangeAtMost(i32, -30, 30);
+        const neg = rng.intRangeLessThan(u2, 0, 2) == 1;
+        const d = normalize(sig, exp, neg);
+        const s = d.format(&buf);
+        const back = Decimal.parse(s) orelse {
+            std.debug.print("unparseable format '{s}' for sig={} exp={}\n", .{ s, sig, exp });
+            return error.TestUnexpectedResult;
+        };
+        try t.expectEqual(std.math.Order.eq, d.cmp(back));
+    }
+    // Small integer powers are exact.
+    i = 0;
+    while (i < 100) : (i += 1) {
+        const base = rng.intRangeAtMost(u32, 0, 20);
+        const n = rng.intRangeAtMost(u32, 0, 10);
+        var want: u64 = 1;
+        var k: u32 = 0;
+        while (k < n) : (k += 1) want *= base;
+        try t.expectEqual(std.math.Order.eq, Decimal.fromInt(base).powInt(@intCast(n)).cmp(Decimal.fromInt(@intCast(want))));
+    }
+    try t.expectEqualStrings("0", Decimal.zero.powInt(-3).format(&buf));
+    // Factorials: 20! exact and large factorials stay normalized.
+    try t.expectEqualStrings("2432902008176640000", Decimal.factorial(20).format(&buf));
+    var f = Decimal.factorial(1000);
+    try t.expect(digitCount(f.sig) <= 34);
+    try t.expect(f.exp > 2500);
+    f = Decimal.factorial(0);
+    try t.expectEqualStrings("1", f.format(&buf));
 }
 
 test "decimal: factorial and powers are exact" {

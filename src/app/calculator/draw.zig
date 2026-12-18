@@ -1276,11 +1276,12 @@ fn drawFinPanel(app: *App, cr: *c.cairo_t) void {
     textLeft(cr, sum_line[0..sn], rx + 24, y_sum, 13, true);
 
     if (app.fin_amort_status != .ok or app.fin_rows_count == 0) return;
+    const fin_rows = app.fin_rows orelse return;
     const start = app.fin_page * 12;
     const end = @min(app.fin_rows_count, start + 12);
     var r: usize = start;
     while (r < end) : (r += 1) {
-        const row = app.fin_rows[r];
+        const row = fin_rows[r];
         const y = y_sum + 22 + @as(f64, @floatFromInt(r - start)) * 16;
         if (!app.clipHit(rx + 16, y - 12, w - rx - 32, 16)) continue;
         var ib: [48]u8 = undefined;
@@ -1535,9 +1536,9 @@ fn drawStatsPanel(app: *App, cr: *c.cairo_t) void {
     const kparsed = std.fmt.parseInt(i64, kt, 10) catch null;
     put(&lb, &n, "P(X≤k) ");
     if (nparsed != null and pt != null and kparsed != null and pt.? >= 0 and pt.? <= 1 and nparsed.? <= app_mod.calc.stats.max_binomial_n) {
-        put(&lb, &n, std.fmt.bufPrint(&nb, "{d:.10}", .{app_mod.calc.stats.binomialCdf(&app.stats_bin_scratch, kparsed.?, nparsed.?, pt.?)}) catch "—");
+        put(&lb, &n, std.fmt.bufPrint(&nb, "{d:.10}", .{app_mod.calc.stats.binomialCdf(kparsed.?, nparsed.?, pt.?)}) catch "—");
         put(&lb, &n, "   P(X=k) ");
-        put(&lb, &n, std.fmt.bufPrint(&nb, "{d:.10}", .{app_mod.calc.stats.binomialPmf(&app.stats_bin_scratch, kparsed.?, nparsed.?, pt.?)}) catch "—");
+        put(&lb, &n, std.fmt.bufPrint(&nb, "{d:.10}", .{app_mod.calc.stats.binomialPmf(kparsed.?, nparsed.?, pt.?)}) catch "—");
     } else {
         put(&lb, &n, "—   P(X=k) —");
     }

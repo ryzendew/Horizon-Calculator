@@ -14,6 +14,69 @@ const theme_mod = @import("theme");
 const c = wl.c;
 const App = app_mod.App;
 
+extern fn inotify_init1(flags: c_int) c_int;
+extern fn inotify_add_watch(fd: c_int, pathname: [*:0]const u8, mask: c_uint) c_int;
+extern fn inotify_rm_watch(fd: c_int, wd: c_int) c_int;
+
+/// Event-driven DE palette watcher: the main loop sleeps in poll() until
+/// Wayland or the palette directory changes instead of waking every second.
+const PaletteWatch = struct {
+    fd: c_int = -1,
+    wd: c_int = -1,
+    exact: bool = false,
+    dir: [1200]u8 = undefined,
+    dir_len: usize = 0,
+
+    const mask: c_uint = 0x00000004 | 0x00000008 | 0x00000040 | 0x00000080 | 0x00000100 | 0x00000200;
+
+    fn addWatch(self: *PaletteWatch, dir: []const u8, exact: bool) bool {
+        if (self.fd < 0 or dir.len == 0 or dir.len >= self.dir.len) return false;
+        @memcpy(self.dir[0..dir.len], dir);
+        self.dir[dir.len] = 0;
+        const wd = inotify_add_watch(self.fd, @ptrCast(&self.dir[0]), mask);
+        if (wd < 0) return false;
+        if (self.wd >= 0 and self.wd != wd) _ = inotify_rm_watch(self.fd, self.wd);
+        self.wd = wd;
+        self.dir_len = dir.len;
+        self.exact = exact;
+        return true;
+    }
+
+    fn refresh(self: *PaletteWatch) void {
+        var pbuf: [1200]u8 = undefined;
+        const ppath = persist.dePalettePath(&pbuf) orelse return;
+        const slash = std.mem.lastIndexOfScalar(u8, ppath, '/') orelse return;
+        const dir = ppath[0..slash];
+        if (self.exact and self.dir_len == dir.len and std.mem.eql(u8, self.dir[0..self.dir_len], dir)) return;
+        if (self.addWatch(dir, true)) return;
+        const pslash = std.mem.lastIndexOfScalar(u8, dir, '/') orelse return;
+        const parent = dir[0..pslash];
+        if (self.exact or self.dir_len != parent.len or !std.mem.eql(u8, self.dir[0..self.dir_len], parent)) {
+            _ = self.addWatch(parent, false);
+        }
+    }
+
+    fn init(self: *PaletteWatch) void {
+        const fd = inotify_init1(0o4000 | 0o2000000); // IN_NONBLOCK | IN_CLOEXEC
+        if (fd < 0) return;
+        self.fd = fd;
+        self.refresh();
+    }
+
+    fn drain(self: *PaletteWatch) bool {
+        if (self.fd < 0) return false;
+        var buf: [2048]u8 = undefined;
+        var got = false;
+        while (true) {
+            const n = c.read(self.fd, &buf, buf.len);
+            if (n <= 0) break;
+            got = true;
+        }
+        if (!self.exact) self.refresh();
+        return got;
+    }
+};
+
 fn cbPointerMove(ctx: *anyopaque, x: f64, y: f64) void {
     const app: *App = @ptrCast(@alignCast(ctx));
     app.onPointerMove(x, y);
@@ -323,6 +386,8 @@ pub fn main() !void {
     // then overlay the matugen-generated file when present (§9-adjacent).
     app.base_pal = app.pal;
     app.pollMatugenPalette();
+    var palette_watch = PaletteWatch{};
+    palette_watch.init();
     app.rates_date = persist.loadRates(&app.rates, &app.rates_date_buf);
     if (cfg.update_rates and cfg.rates_source.len > 0) {
         _ = persist.refreshRates(cfg.rates_source, &app.rates, &app.rates_date_buf);
@@ -353,7 +418,9 @@ pub fn main() !void {
 
     var fds = [_]c.struct_pollfd{
         .{ .fd = wayland.getFd(), .events = c.POLLIN, .revents = 0 },
+        .{ .fd = palette_watch.fd, .events = c.POLLIN, .revents = 0 },
     };
+    const poll_nfds: c_ulong = if (palette_watch.fd >= 0) 2 else 1;
     // Demo/self-test: HORIZON_CALC_DEMO=1 auto-toggles the mode once shortly
     // after startup (exercises the transition without any input devices).
     const demo = c.getenv("HORIZON_CALC_DEMO") != null;
@@ -388,8 +455,11 @@ pub fn main() !void {
             break;
         }
         wayland.flush();
-        const timeout: i32 = if (app.anim.active or app.pressAnimActive() or app.releaseAnimActive() or app.notesAnimActive() or demo_hover or (demo and (!demo_done or !demo2_done))) 16 else 1000;
-        _ = c.poll(&fds, 1, timeout);
+        const busy = app.anim.active or app.pressAnimActive() or app.releaseAnimActive() or app.notesAnimActive() or demo_hover or (demo and (!demo_done or !demo2_done));
+        // With the inotify palette watch active the loop can sleep
+        // indefinitely while idle (0% CPU); otherwise fall back to 1s.
+        const timeout: i32 = if (busy) 16 else if (palette_watch.fd >= 0) -1 else 1000;
+        _ = c.poll(&fds, poll_nfds, timeout);
         if (prepared and (fds[0].revents & c.POLLIN) != 0) {
             wayland.readEvents();
             while (wayland.dispatchPendingRaw() > 0) {}
@@ -398,11 +468,15 @@ pub fn main() !void {
             // every later prepare/flush wedges on the display mutex.
             wayland.cancelRead();
         }
+        if (palette_watch.fd >= 0 and (fds[1].revents & c.POLLIN) != 0) {
+            _ = palette_watch.drain();
+            app.pollMatugenPalette();
+        }
         // Advance the mode-switch animation (also drives the demo toggle).
         app.tickAnim();
         app.tickNotesDrawer();
         if (app.pressAnimActive() or app.releaseAnimActive()) app.requestRedraw();
-        if (App.nowMs() - app.matugen_last_check >= 1000) {
+        if (palette_watch.fd < 0 and App.nowMs() - app.matugen_last_check >= 1000) {
             app.matugen_last_check = App.nowMs();
             app.pollMatugenPalette();
         }

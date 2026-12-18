@@ -184,15 +184,26 @@ pub fn predict(reg: Regression, x: Decimal) Decimal {
 // ── Normal distribution ────────────────────────────────────────────────
 
 pub fn phi(z: f64) f64 {
-    return 0.5 * (1 + c.erf(z / std.math.sqrt(2.0)));
+    // erfc keeps the lower tail accurate far below 1e-16; the common
+    // 0.5*(1+erf) form cancels to zero for z < -5.8.
+    return 0.5 * c.erfc(-z / std.math.sqrt(2.0));
 }
 
 pub fn phiInv(p: f64) ?f64 {
     if (!(p > 0 and p < 1)) return null;
-    var lo: f64 = -10;
-    var hi: f64 = 10;
+    // Reflect above the median: 1-p is exact for p in [0.5, 1), and the
+    // lower tail avoids the f64 plateau where phi(z) rounds to 1.
+    if (p > 0.5) return -phiInv(1 - p).?;
+    var lo: f64 = -8;
+    var hi: f64 = 8;
+    var step: f64 = 8;
+    while (phi(lo) > p) {
+        hi = lo;
+        lo -= step;
+        step *= 2;
+    }
     var iter: usize = 0;
-    while (iter < 200 and hi - lo > 1e-13) : (iter += 1) {
+    while (iter < 200 and hi - lo > 1e-14) : (iter += 1) {
         const mid = lo + (hi - lo) / 2;
         if (phi(mid) < p) {
             lo = mid;
@@ -210,51 +221,109 @@ pub fn normalBetween(a: f64, b: f64, mu: f64, sigma: f64) ?f64 {
 
 // ── Binomial ───────────────────────────────────────────────────────────
 
-fn binomialRel(scratch: []f64, n: u32, p: f64) ?f64 {
-    // Fills scratch[0..n] with pmf ratios relative to the mode and
-    // returns their sum. Caller guarantees 0 < p < 1, n ≥ 1,
-    // scratch.len ≥ n+1. Relative values ≤ 1 (mode is maximal).
+// Binomial probabilities are accumulated relative to the mode (the largest
+// pmf term, set to 1) so nothing underflows for large n. Two lightweight
+// passes over at most n terms avoid a scratch array entirely.
+
+fn binomialMode(n: u32, p: f64) u32 {
     const nf: f64 = @floatFromInt(n);
     var mode: u32 = @intFromFloat(@floor((nf + 1) * p));
     if (mode > n) mode = n;
-    for (scratch[0 .. n + 1]) |*v| v.* = 0;
-    scratch[mode] = 1;
+    return mode;
+}
+
+fn binomialStepUp(n: u32, p: f64, k: u32) f64 {
+    return @as(f64, @floatFromInt(n - k)) / @as(f64, @floatFromInt(k + 1)) * (p / (1 - p));
+}
+
+fn binomialStepDown(n: u32, p: f64, k: u32) f64 {
+    return @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(n - k + 1)) * ((1 - p) / p);
+}
+
+/// Sum of all pmf ratios relative to the mode.
+fn binomialTotal(n: u32, p: f64, mode: u32) f64 {
     var total: f64 = 1;
+    var rel: f64 = 1;
     var k = mode;
     while (k < n) {
-        const ratio = @as(f64, @floatFromInt(n - k)) / @as(f64, @floatFromInt(k + 1)) * (p / (1 - p));
-        scratch[k + 1] = scratch[k] * ratio;
-        total += scratch[k + 1];
+        rel *= binomialStepUp(n, p, k);
+        total += rel;
         k += 1;
     }
+    rel = 1;
+    k = mode;
     while (k > 0) {
-        const ratio = @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(n - k + 1)) * ((1 - p) / p);
-        scratch[k - 1] = scratch[k] * ratio;
-        total += scratch[k - 1];
+        rel *= binomialStepDown(n, p, k);
+        total += rel;
         k -= 1;
     }
     return total;
 }
 
-pub fn binomialPmf(scratch: []f64, k: i64, n: u32, p: f64) f64 {
+/// Ratio of pmf(k) to pmf(mode).
+fn binomialRelAt(n: u32, p: f64, mode: u32, k: u32) f64 {
+    var rel: f64 = 1;
+    if (k >= mode) {
+        var j = mode;
+        while (j < k) : (j += 1) rel *= binomialStepUp(n, p, j);
+    } else {
+        var j = mode;
+        while (j > k) : (j -= 1) rel *= binomialStepDown(n, p, j);
+    }
+    return rel;
+}
+
+pub fn binomialPmf(k: i64, n: u32, p: f64) f64 {
     if (k < 0 or k > @as(i64, n)) return 0;
     if (p <= 0) return if (k == 0) 1 else 0;
     if (p >= 1) return if (k == @as(i64, n)) 1 else 0;
-    if (scratch.len < @as(usize, n) + 1) return 0;
-    const total = binomialRel(scratch, n, p) orelse return 0;
-    return scratch[@intCast(k)] / total;
+    const ku: u32 = @intCast(k);
+    const mode = binomialMode(n, p);
+    var total: f64 = 1;
+    var rel: f64 = 1;
+    var target: f64 = if (ku == mode) 1 else 0;
+    var j = mode;
+    while (j < n) : (j += 1) {
+        rel *= binomialStepUp(n, p, j);
+        total += rel;
+        if (j + 1 == ku) target = rel;
+    }
+    rel = 1;
+    j = mode;
+    while (j > 0) : (j -= 1) {
+        rel *= binomialStepDown(n, p, j);
+        total += rel;
+        if (j - 1 == ku) target = rel;
+    }
+    if (!(total > 0) or !std.math.isFinite(total)) return 0;
+    return target / total;
 }
 
-pub fn binomialCdf(scratch: []f64, k: i64, n: u32, p: f64) f64 {
+pub fn binomialCdf(k: i64, n: u32, p: f64) f64 {
     if (k < 0) return 0;
     if (k >= @as(i64, n)) return 1;
     if (p <= 0) return 1;
     if (p >= 1) return 0;
-    if (scratch.len < @as(usize, n) + 1) return 0;
-    const total = binomialRel(scratch, n, p) orelse return 0;
+    const ku: u32 = @intCast(k);
+    const mode = binomialMode(n, p);
+    var total: f64 = 1;
     var sum: f64 = 0;
-    var i: usize = 0;
-    while (i <= @as(usize, @intCast(k))) : (i += 1) sum += scratch[i];
+    var rel: f64 = 1;
+    var j = mode;
+    while (j > 0) : (j -= 1) {
+        rel *= binomialStepDown(n, p, j);
+        total += rel;
+        if (j - 1 <= ku) sum += rel;
+    }
+    if (mode <= ku) sum += 1; // mode term
+    rel = 1;
+    j = mode;
+    while (j < n) : (j += 1) {
+        rel *= binomialStepUp(n, p, j);
+        total += rel;
+        if (j + 1 <= ku) sum += rel;
+    }
+    if (!(total > 0) or !std.math.isFinite(total)) return 0;
     return sum / total;
 }
 
@@ -341,24 +410,57 @@ test "stats: normal and binomial vectors" {
     try t.expect(phiInv(0) == null and phiInv(1) == null and phiInv(-0.5) == null);
     try t.expect(@abs(normalBetween(-1, 1, 0, 1).? - 0.6826894921) < 1e-9);
     try t.expect(normalBetween(0, 1, 0, 0) == null);
+    // Lower-tail accuracy from erfc (values far below f64 1-eps).
+    try t.expect(@abs(phi(-10) - 7.619853024160595e-24) < 1e-36);
+    try t.expect(@abs(phi(-8) - 6.22096057427182e-16) < 1e-28);
+    try t.expect(@abs(phi(8) - (1.0 - 6.22096057427182e-16)) < 1e-15);
+    // Inverse normal across moderate and extreme tails, with symmetry.
+    const inv_cases = [_]struct { p: f64, z: f64 }{
+        .{ .p = 0.001, .z = -3.090232306167813 },
+        .{ .p = 1e-6, .z = -4.753424308822899 },
+        .{ .p = 1e-9, .z = -5.9978070150076865 },
+        .{ .p = 1e-12, .z = -7.034483825301132 },
+        .{ .p = 1e-15, .z = -7.941345326170995 },
+        .{ .p = 1e-100, .z = -21.27345356096532 },
+        .{ .p = 1e-300, .z = -37.0470962993612 },
+    };
+    for (inv_cases) |ic| {
+        const z = phiInv(ic.p).?;
+        try t.expect(@abs(z - ic.z) < 1e-9);
+        try t.expect(@abs(phiInv(1 - ic.p).? + ic.z) < 1e-9);
+    }
+    try t.expect(@abs(phiInv(0.5).?) < 1e-14);
 
-    var scratch: [128]f64 = undefined;
-    try t.expect(@abs(binomialCdf(&scratch, 3, 10, 0.5) - 0.171875) < 1e-12);
-    try t.expect(@abs(binomialPmf(&scratch, 3, 10, 0.5) - 120.0 / 1024.0) < 1e-12);
-    try t.expectEqual(@as(f64, 0), binomialCdf(&scratch, -1, 10, 0.5));
-    try t.expectEqual(@as(f64, 1), binomialCdf(&scratch, 10, 10, 0.5));
-    try t.expectEqual(@as(f64, 1), binomialCdf(&scratch, 99, 10, 0.5));
-    try t.expectEqual(@as(f64, 0), binomialPmf(&scratch, 11, 10, 0.5));
-    try t.expectEqual(@as(f64, 1), binomialPmf(&scratch, 0, 10, 0));
-    try t.expectEqual(@as(f64, 1), binomialPmf(&scratch, 10, 10, 1));
+    try t.expect(@abs(binomialCdf(3, 10, 0.5) - 0.171875) < 1e-12);
+    try t.expect(@abs(binomialPmf(3, 10, 0.5) - 120.0 / 1024.0) < 1e-12);
+    try t.expectEqual(@as(f64, 0), binomialCdf(-1, 10, 0.5));
+    try t.expectEqual(@as(f64, 1), binomialCdf(10, 10, 0.5));
+    try t.expectEqual(@as(f64, 1), binomialCdf(99, 10, 0.5));
+    try t.expectEqual(@as(f64, 0), binomialPmf(11, 10, 0.5));
+    try t.expectEqual(@as(f64, 1), binomialPmf(0, 10, 0));
+    try t.expectEqual(@as(f64, 1), binomialPmf(10, 10, 1));
+    // k below the mode and above the mode agree with the complement.
+    try t.expect(@abs(binomialCdf(2, 10, 0.5) - 56.0 / 1024.0) < 1e-12);
+    try t.expect(@abs(binomialCdf(7, 10, 0.5) - (1.0 - 56.0 / 1024.0)) < 1e-12);
+    try t.expect(@abs(binomialCdf(1, 10, 0.2) - 0.3758096384) < 1e-10);
+    try t.expect(@abs(binomialCdf(9, 10, 0.8) - (1.0 - 0.1073741824)) < 1e-10);
+    // Skewed probabilities exercise both recurrence directions.
+    try t.expect(@abs(binomialCdf(2, 10, 0.99) - 4.42036e-15) < 1e-26);
+    try t.expect(@abs(binomialPmf(2, 10, 0.99) - 4.41045e-15) < 1e-26);
+    try t.expect(@abs(binomialCdf(1, 10, 0.01) - 0.9957337997571688) < 1e-12);
+    try t.expect(@abs(binomialCdf(100, 10000, 0.01) - 0.526562534053927) < 1e-9);
+    try t.expect(@abs(binomialPmf(100, 10000, 0.01) - 0.0400618057740014) < 1e-12);
 }
 
 test "stats: binomial large n does not underflow" {
     const t = std.testing;
-    const scratch = try std.testing.allocator.alloc(f64, 10001);
-    defer std.testing.allocator.free(scratch);
-    const cdf = binomialCdf(scratch, 5000, 10000, 0.5);
+    const cdf = binomialCdf(5000, 10000, 0.5);
     try t.expect(cdf > 0.49 and cdf < 0.51);
-    const pmf = binomialPmf(scratch, 5000, 10000, 0.5);
+    const pmf = binomialPmf(5000, 10000, 0.5);
     try t.expect(pmf > 0.0079 and pmf < 0.0081); // ~1/sqrt(2π·2500) ≈ 0.007978
+    const tail = binomialPmf(9000, 10000, 0.5);
+    try t.expect(tail >= 0 and tail < 1e-300);
+    // Upper tail close to 1 and extreme lower tail.
+    try t.expect(@abs(binomialCdf(9999, 10000, 0.5) - 0.9999999999891344) < 1e-12);
+    try t.expectEqual(@as(f64, 0), binomialCdf(0, 10000, 0.5)); // underflows below f64 min
 }

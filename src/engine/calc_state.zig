@@ -1375,3 +1375,4 @@ test "calc: solve lines set the root as entry (M13)" {
     try t.expectEqualStrings("Unexpected token", c.eng.text());
     _ = &buf;
 }
+

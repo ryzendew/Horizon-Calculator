@@ -483,17 +483,36 @@ const Parser = struct {
         return vfin(r);
     }
 
+    /// Decimal exponents are i32; refuse magnitudes far beyond any
+    /// practical result instead of letting exponent arithmetic overflow.
+    const max_abs_exp: i64 = 500_000_000;
+
+    fn expOverflow(a_exp: i32, b_exp: i32, add_exps: bool) bool {
+        const v: i64 = if (add_exps) @as(i64, a_exp) + @as(i64, b_exp) else @as(i64, a_exp) - @as(i64, b_exp);
+        return v > max_abs_exp or v < -max_abs_exp;
+    }
+
     fn evalBinaryDec(op: Op, a: Decimal, b: Decimal) VResult {
         return switch (op) {
             .add => .{ .value = .{ .dec = a.add(b) } },
             .sub => .{ .value = .{ .dec = a.sub(b) } },
-            .mul => .{ .value = .{ .dec = a.mul(b) } },
-            .div => if (b.isZero()) .{ .err = .div_zero } else .{ .value = .{ .dec = a.div(b) } },
+            .mul => if (a.sig != 0 and b.sig != 0 and expOverflow(a.exp, b.exp, true))
+                .{ .err = .overflow }
+            else
+                .{ .value = .{ .dec = a.mul(b) } },
+            .div => if (b.isZero())
+                .{ .err = .div_zero }
+            else if (a.sig != 0 and expOverflow(a.exp, b.exp, false))
+                .{ .err = .overflow }
+            else
+                .{ .value = .{ .dec = a.div(b) } },
             .mod => decMod(a, b),
             .pow_ => blk: {
                 if (a.isZero() and b.toFloat() < 0) break :blk .{ .err = .div_zero };
                 if (b.toInt64()) |n| {
                     if (n >= -9999 and n <= 9999) {
+                        const scaled: i64 = @as(i64, a.exp) * @as(i64, n);
+                        if (scaled > max_abs_exp or scaled < -max_abs_exp) break :blk .{ .err = .overflow };
                         break :blk .{ .value = .{ .dec = a.powInt(@intCast(n)) } };
                     }
                 }
@@ -678,7 +697,15 @@ test "parser: precedence and parentheses (§6.3/§8.3)" {
     try expectValue("(27/3)^2", .deg, 81);
     try expectValue("2^3^2", .deg, 512); // right-assoc power
     try expectValue("-2^2", .deg, -4); // unary minus below power
+    try expectValue("(-2)^2", .deg, 4);
     try expectValue("3(4+1)", .deg, 15); // implicit multiplication
+    try expectValue("(1+2)(3+4)", .deg, 21);
+    try expectValue("2 + 10 mod 4", .deg, 4);
+    try expectValue("10 mod 4 * 2", .deg, 4);
+    try expectValue("1 - 2 - 3", .deg, -4); // left-assoc subtraction
+    try expectValue("100 / 10 / 2", .deg, 5);
+    try expectValue("2(3)^2", .deg, 18); // implicit mult vs power
+    try expectValue("1,000.5 + 0.5", .deg, 1001);
 }
 
 test "parser: implicit multiplication binds tighter than division" {
@@ -697,12 +724,25 @@ test "parser: percent semantics (§8.4)" {
 
 test "parser: functions, constants, EE and grouping" {
     try expectValue("sin(30)", .deg, 0.5);
+    try expectValue("cos(60)", .deg, 0.5);
+    try expectValue("sin30", .deg, 0.5); // function application without parens
     try expectValue("sqrt(16)", .deg, 4);
+    try expectValue("sqrt 16", .deg, 4);
+    try expectValue("cbrt(-27)", .deg, -3);
     try expectValue("1.2EE3", .deg, 1200);
+    try expectValue("1.2EE-3", .deg, 0.0012);
+    try expectValue("1e3 + 2", .deg, 1002);
+    try expectValue("2e", .deg, 2 * std.math.e); // lone e is Euler's number
     try expectValue("1,000 + 1", .deg, 1001);
     try expectValue("5!", .deg, 120);
+    try expectValue("0!", .deg, 1);
     try expectValue("10 mod 3", .deg, 1);
     try expectValue("log2(8)", .deg, 3);
+    try expectValue("log(1000)", .deg, 3);
+    try expectValue("ln(e)", .deg, 1);
+    try expectValue("abs(-7.5)", .deg, 7.5);
+    try expectValue("sin(45)", .deg, std.math.sqrt(2.0) / 2);
+    try expectValue("1e-3 + 2e-3", .deg, 0.003);
 }
 
 test "parser: errors are distinct (§8.5)" {
@@ -712,6 +752,22 @@ test "parser: errors are distinct (§8.5)" {
     try std.testing.expectEqual(engine.ErrKind.too_large, eval("2000!", .deg).err);
     try std.testing.expectEqual(engine.ErrKind.syntax, eval("(2+3", .deg).err);
     try std.testing.expectEqual(engine.ErrKind.syntax, eval("2 +", .deg).err);
+    // More domain/limit/error cases.
+    try std.testing.expectEqual(engine.ErrKind.factorial, eval("(-1)!", .deg).err);
+    try std.testing.expectEqual(engine.ErrKind.factorial, eval("0.5!", .deg).err);
+    try std.testing.expectEqual(engine.ErrKind.too_large, eval("1001!", .deg).err);
+    try std.testing.expectEqual(engine.ErrKind.domain, eval("ln(0)", .deg).err);
+    try std.testing.expectEqual(engine.ErrKind.domain, eval("log(-5)", .deg).err);
+    try std.testing.expectEqual(engine.ErrKind.domain, eval("acos(2)", .deg).err);
+    try std.testing.expectEqual(engine.ErrKind.domain, eval("atanh(1)", .deg).err);
+    try std.testing.expectEqual(engine.ErrKind.domain, eval("tan(90)", .deg).err);
+    try std.testing.expectEqual(engine.ErrKind.overflow, eval("exp(1000)", .deg).err);
+    try std.testing.expectEqual(engine.ErrKind.div_zero, eval("5 mod 0", .deg).err);
+    try std.testing.expectEqual(engine.ErrKind.syntax, eval("1 + * 2", .deg).err);
+    try std.testing.expectEqual(engine.ErrKind.syntax, eval("()", .deg).err);
+    // Exponent arithmetic that would overflow i32 is a clean overflow.
+    try std.testing.expectEqual(engine.ErrKind.overflow, eval("(1e50000)^9999 * (1e50000)^9999", .deg).err);
+    try std.testing.expectEqual(engine.ErrKind.overflow, eval("(1e50000)^9999 * 1e50000", .deg).err);
 }
 
 test "parser: decimal exactness (§8.1 regression list)" {

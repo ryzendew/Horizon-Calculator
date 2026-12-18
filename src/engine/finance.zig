@@ -178,7 +178,6 @@ pub const AmortRow = struct {
     period: u32 = 0,
     interest: Decimal = .{},
     principal: Decimal = .{},
-    payment: Decimal = .{},
     balance: Decimal = .{},
 };
 
@@ -237,7 +236,6 @@ pub fn amortize(
             .period = k,
             .interest = interest,
             .principal = princ,
-            .payment = pay,
             .balance = balance,
         };
         rows += 1;
@@ -346,11 +344,20 @@ test "finance: amortization vectors" {
     var tot = Decimal.zero;
     for (rows[0..res.rows]) |row| tot = tot.add(row.interest);
     try t.expectEqualStrings("79.42", fmtMoney(tot, &buf));
-    try t.expectEqualStrings("106.60", fmtMoney(rows[res.rows - 1].payment, &buf));
+    try t.expectEqualStrings("106.60", fmtMoney(rows[res.rows - 1].principal.add(rows[res.rows - 1].interest), &buf));
     try t.expect(rows[res.rows - 1].balance.isZero());
-    // Invariants: principal + interest == payment each row.
-    for (rows[0..res.rows]) |row| {
-        try t.expectEqual(row.payment.cmp(row.principal.add(row.interest)), row.principal.add(row.interest).cmp(row.payment));
+    // Invariants: principal + interest == payment every row, and balance
+    // rolls forward from the previous balance.
+    {
+        var prev = D("1200").?;
+        for (rows[0..res.rows]) |row| {
+            const pay = row.principal.add(row.interest);
+            if (row.period < res.rows) {
+                try t.expectEqual(std.math.Order.eq, pay.cmp(res.payment));
+            }
+            try t.expectEqual(std.math.Order.eq, row.balance.cmp(prev.add(row.interest).sub(row.principal)));
+            prev = row.balance;
+        }
     }
 
     res = amortize(D("1200").?, D("12").?, 12, 12, D("10").?, &rows);
@@ -358,7 +365,7 @@ test "finance: amortization vectors" {
     tot = Decimal.zero;
     for (rows[0..res.rows]) |row| tot = tot.add(row.interest);
     try t.expectEqualStrings("72.68", fmtMoney(tot, &buf));
-    try t.expectEqualStrings("106.48", fmtMoney(rows[res.rows - 1].payment, &buf));
+    try t.expectEqualStrings("106.48", fmtMoney(rows[res.rows - 1].principal.add(rows[res.rows - 1].interest), &buf));
 
     res = amortize(D("350000").?, D("6.5").?, 360, 12, D("0").?, &rows);
     try t.expectEqual(@as(usize, 360), res.rows);

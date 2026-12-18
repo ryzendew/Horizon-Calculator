@@ -286,7 +286,9 @@ pub const App = struct {
     fin_irr_dirty: bool = true,
     fin_amort_buf: [4][20]u8 = @splat(@splat(0)), // principal, rate%, periods, extra
     fin_amort_len: [4]usize = @splat(0),
-    fin_rows: [calc.finance.max_periods]calc.finance.AmortRow = @splat(.{}),
+    /// Amortization schedule rows, allocated lazily on first Fin use so the
+    /// base app footprint stays small.
+    fin_rows: ?*[calc.finance.max_periods]calc.finance.AmortRow = null,
     fin_rows_count: usize = 0,
     fin_amort_total_interest: engine.Decimal = .{},
     fin_amort_payment: engine.Decimal = .{},
@@ -313,7 +315,6 @@ pub const App = struct {
     stats_bin_len: [3]usize = @splat(0),
     stats_x0_buf: [20]u8 = @splat(0),
     stats_x0_len: usize = 0,
-    stats_bin_scratch: [10001]f64 = @splat(0),
     stats_focus: u8 = 0,
     stats_seeded: bool = false,
     base_pal: theme.Palette = .{},
@@ -375,7 +376,15 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        if (self.fin_rows) |rows| self.wl.allocator.destroy(rows);
         self.wl.allocator.destroy(self);
+    }
+
+    fn ensureFinRows(self: *App) ?*[calc.finance.max_periods]calc.finance.AmortRow {
+        if (self.fin_rows) |rows| return rows;
+        const rows = self.wl.allocator.create([calc.finance.max_periods]calc.finance.AmortRow) catch return null;
+        self.fin_rows = rows;
+        return rows;
     }
 
     pub fn requestRedraw(self: *App) void {
@@ -2319,14 +2328,18 @@ pub const App = struct {
                 if (engine.Decimal.parse(rtxt)) |rate| {
                     if (std.fmt.parseInt(u32, ntxt, 10)) |periods| {
                         const extra = if (etxt.len == 0) engine.Decimal.zero else finParseOrZero(etxt);
-                        const res = calc.finance.amortize(principal, rate, periods, calc.finance.perYearAt(self.fin_per_index), extra, &self.fin_rows);
-                        self.fin_amort_status = res.status;
-                        self.fin_amort_payment = res.payment;
-                        if (res.status == .ok) {
-                            self.fin_rows_count = res.rows;
-                            for (self.fin_rows[0..res.rows]) |row| {
-                                self.fin_amort_total_interest = self.fin_amort_total_interest.add(row.interest);
+                        if (self.ensureFinRows()) |rows| {
+                            const res = calc.finance.amortize(principal, rate, periods, calc.finance.perYearAt(self.fin_per_index), extra, rows[0..]);
+                            self.fin_amort_status = res.status;
+                            self.fin_amort_payment = res.payment;
+                            if (res.status == .ok) {
+                                self.fin_rows_count = res.rows;
+                                for (rows[0..res.rows]) |row| {
+                                    self.fin_amort_total_interest = self.fin_amort_total_interest.add(row.interest);
+                                }
                             }
+                        } else {
+                            self.fin_amort_status = .invalid;
                         }
                     } else |_| {
                         self.fin_amort_status = .invalid;
@@ -3145,3 +3158,4 @@ pub const App = struct {
         }
     }
 };
+
